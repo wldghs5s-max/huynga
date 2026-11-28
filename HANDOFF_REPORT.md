@@ -76,9 +76,9 @@
 - `[Suite 6] hunt_* 9개 세션 추적·319스냅샷 + DemonstratedWalk 100% 검증`: `hunt추적=9개 | 스냅샷=319장 | 시연간선누락=0/817 | 벽겹침=0 | 팝업오탐=0 | 실패=0 -> PASS`
 
 ### B. `--audit all` 상세 지표 (`analysis/phase1_report.md`, `analysis/phase2_hunt_audit.md`)
-- `DemonstratedWalk` 커버리지 (F1~F10): 모든 층 `missingInDemoWalk=0`, `staticRectOverlap=0`, `downBlockedConflicts=0` (817/817 시연 간선 100% 일치).
-- 본화면 몹 탐지 (`mmNear>=2 & Screen==0` 미탐 프레임 수 / 2,377 던전 프레임):
-  - `F01=0, F02=2, F03=3, F04=1, F05=3, F06=1, F07=2, F08=5, F09=0, F10=1` (총 `18/2377` 프레임).
+- `DemonstratedWalk` 커버리지 (F1~F10): 모든 층 `missingInDemoWalk=0`, `staticRectOverlap=0`, `downBlockedConflicts=0` (총 `union 767`간선 및 `Suite 6` 순차 `817/817` 전환 간선 100% 일치).
+- 본화면 몹 탐지 (`mmNear>=2 & Screen==0` 미탐 프레임 수 / F1~F10 합계 `2,411` 던전 프레임):
+  - `F01=0, F02=2, F03=3, F04=1, F05=3, F06=1, F07=2, F08=5, F09=0, F10=1` (총 `18/2411` 프레임).
 - `Comma` 키 44회 창 회귀:
   - `AnyDropNearWindow=21/44 (47.7%)`, `ExactTile<=1=19/44 (43.2%)` — 인간 플레이 중 화면에 드랍물이 없는 상태에서 눌린 빈 `Comma` 키 입력 다수가 포함되어 전체 평균이 낮게 집계되며, 실제 드랍이 존재하는 확정 창 및 핵심 실패 스냅샷 회귀는 모두 통과함.
 - `--probe-img` 핵심 실전 스냅샷 4종:
