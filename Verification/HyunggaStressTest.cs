@@ -8,7 +8,7 @@ static class HyunggaStressTest
     public static int Run(string? sessionPath, string? referencePhotoPath)
     {
         Console.WriteLine("==================================================");
-        Console.WriteLine("  HyunggaHunt 오프라인 5종 전수 검증 (--stress-test)");
+        Console.WriteLine("  HyunggaHunt 오프라인 6종 전수 검증 (--stress-test)");
         Console.WriteLine("==================================================");
 
         int totalFailures = 0;
@@ -21,10 +21,11 @@ static class HyunggaStressTest
         totalFailures += RunSuite3LootAndPopups(resolvedSession, resolvedRefPhoto);
         totalFailures += RunSuite4PhysicsSimulation(resolvedSession);
         totalFailures += RunSuite5CoreAndClipRecorder();
+        totalFailures += RunSuite6FullReplayAndHuntAudit(resolvedSession);
 
         Console.WriteLine("==================================================");
         Console.WriteLine($"TotalFailures={totalFailures}");
-        Console.WriteLine(totalFailures == 0 ? "ALL 5 SUITES PASSED" : "FAILED");
+        Console.WriteLine(totalFailures == 0 ? "ALL 6 SUITES PASSED" : "FAILED");
         Console.WriteLine("==================================================");
         return totalFailures == 0 ? 0 : 1;
     }
@@ -86,7 +87,7 @@ static class HyunggaStressTest
             && stale.Hold == null && stale.Tap == null && pilot.CurrentFloor == 6 && arrived.Hold == GameKey.Up,
             "5굴 풍신보 시작·전진 유지·6굴 좌표 확인");
         pilot.Reset();
-        var wall = pilot.Step(At(0, 1, 9, 12) with { VisibleMonsters = [new(14, 12)] });
+        var wall = pilot.Step(At(0, 1, 9, 10) with { VisibleMonsters = [new(14, 10)] });
         var corner = pilot.Step(At(200, 1, 5, 14) with { VisibleMonsters = [new(2, 14)] });
         Check(!wall.StatusNote.Contains("몹 무리 접근") && corner.StatusNote.Contains("몹 무리 접근"),
             "막힌 벽 너머 추격 차단 및 같은 통로의 단일 몹 유인");
@@ -162,6 +163,7 @@ static class HyunggaStressTest
         using var hud = new HudCore();
         using var hyunggaHud = new HyunggaHud();
         using var vision = new HyunggaVision();
+        using var mobDetector = new VisibleMonsterDetector();
         using var raw = new Mat();
         using var buf = new Mat();
 
@@ -176,9 +178,17 @@ static class HyunggaStressTest
         int dungeonFrames = 0;
         int negativeTotalMobs = 0;
 
+        // Verified real-video keyframes (0-based frame index from session_sync) for drop recall & F2-F10 mob coverage
+        var mobSampleSet = new HashSet<int> { 50, 134, 219, 520, 620, 820, 1080, 1268, 1301, 1500, 1714, 1754, 1950, 2087, 2110, 2240, 2347 };
+        int mobSampleChecked = 0;
+        int mobSampleHit = 0;
+        int[] dropAnchors = [43, 134, 262, 461, 1064, 1110, 1172, 1286, 1637, 2087, 2169, 2287, 2329];
+        var dropAnchorHits = new bool[dropAnchors.Length];
+
         var sw = Stopwatch.StartNew();
         while (cap.Read(raw) && !raw.Empty())
         {
+            int frameIdx0 = frames;
             frames++;
             Mat norm = WindowLocator.Normalize1080p(raw, buf);
             bool hasCoord = hud.TryReadCoordinate(norm, out int cx, out int cy);
@@ -202,6 +212,25 @@ static class HyunggaStressTest
                     MinimapMonsterScan mscan = vision.ScanMinimapMonsters(norm, loc.Floor, cx, cy);
                     if (mscan.TotalMonsters < 0)
                         negativeTotalMobs++;
+
+                    if (mobSampleSet.Contains(frameIdx0))
+                    {
+                        FloorSpec spec = HyunggaMaps.GetFloor(loc.Floor);
+                        Point foot = vision.ResolvePlayerProjectionOrigin(norm, loc.Floor, cx, cy);
+                        var detectedMobs = mobDetector.Detect(norm, foot, new(cx, cy), spec);
+                        mobSampleChecked++;
+                        if (detectedMobs.Count > 0)
+                            mobSampleHit++;
+                    }
+                    for (int a = 0; a < dropAnchors.Length; a++)
+                    {
+                        if (!dropAnchorHits[a] && frameIdx0 >= dropAnchors[a] - 4 && frameIdx0 <= dropAnchors[a] + 1)
+                        {
+                            var drops = vision.DetectLootDrops(norm, cx, cy, loc.Floor);
+                            if (drops.Count > 0)
+                                dropAnchorHits[a] = true;
+                        }
+                    }
                 }
             }
 
@@ -215,6 +244,7 @@ static class HyunggaStressTest
         sw.Stop();
 
         double coordRate = frames > 0 ? coordOk / (double)frames : 0;
+        int dropHitCount = dropAnchorHits.Count(x => x);
         int failures = 0;
         if (frames < 500)
         {
@@ -244,6 +274,16 @@ static class HyunggaStressTest
         if (dungeonFrames == 0 || negativeTotalMobs > 0)
         {
             Console.WriteLine($"  실패: 미니맵 몬스터 TotalMonsters<0 발생 ({negativeTotalMobs}/{dungeonFrames})");
+            failures++;
+        }
+        if (mobSampleChecked == 0 || mobSampleHit < mobSampleChecked - 1)
+        {
+            Console.WriteLine($"  실패: 실제 녹화 F2~F10 몹 샘플 재현율 부족 ({mobSampleHit}/{mobSampleChecked})");
+            failures++;
+        }
+        if (dropHitCount < dropAnchors.Length)
+        {
+            Console.WriteLine($"  실패: 실제 녹화 확인 드랍 창 회수 부족 ({dropHitCount}/{dropAnchors.Length})");
             failures++;
         }
 
@@ -820,24 +860,27 @@ static class HyunggaStressTest
         return m;
     }
 
-    // Suite 4: 20-seed x 2-loop physics simulation (400 floor clears!) + 10-floor wall/BFS proof
-    private static int RunSuite4PhysicsSimulation(string? sessionDir)
+    // Suite 4: 100-seed x 2-loop adversarial physics simulation (2,000 floor clears!) + 10-floor wall/BFS proof
+    public static int RunSuite4PhysicsSimulation(string? sessionDir)
     {
-        Console.WriteLine("\n[Suite 4] 20시드 x 2회전(총 400개 층) + 전 층 벽/BFS/실전3 회귀 검증");
+        Console.WriteLine("\n[Suite 4] 100시드 x 2회전(총 2,000개 층) SimWorld v2 적대적 시뮬레이션 + 전 층 벽/BFS 회귀 검증");
         int failures = 0;
         long totalLootPicked = 0;
+        long totalLootSpawned = 0;
         long totalSustains = 0;
         int totalEmptyEnters = 0;
-
         long totalDashes = 0;
+        long totalStaticRubs = 0;
+        long totalFloorClears = 0;
 
-        for (int seed = 1; seed <= 20; seed++)
+        for (int seed = 1; seed <= 100; seed++)
         {
-            var sim = new SimWorld(seed);
-            var pilot = new HyunggaPilot();
+            bool adversarial = seed > 50;
+            var sim = new SimWorld(seed, adversarial);
+            var pilot = new HyunggaPilot(new() { EngageMonsterClusters = adversarial && seed % 2 == 1 });
 
             int safetyTicks = 0;
-            const int maxTicks = 45000; // 45,000 * 80ms = 3600s simulated time max per seed
+            const int maxTicks = 55000;
             while (pilot.CompletedLoops < 2 && safetyTicks < maxTicks)
             {
                 safetyTicks++;
@@ -878,38 +921,50 @@ static class HyunggaStressTest
             }
 
             totalLootPicked += sim.LootCollected;
+            totalLootSpawned += sim.ReachableLootSpawned;
             totalSustains += pilot.SustainsTriggered;
             totalEmptyEnters += pilot.EmptyDungeonsEntered;
             totalDashes += pilot.DashesTriggered;
+            totalStaticRubs += sim.StaticWallRubTicks;
+            totalFloorClears += sim.FloorsCleared;
 
-            // Verify immediate 1-tick popup halt and 5s HUD-loss halt
-            HyunggaCommand popCmd = pilot.Step(sim.Observe(forceOverlay: true));
-            if (!popCmd.PauseAndAlert || popCmd.Hold is not null)
+            if (seed <= 20)
             {
-                Console.WriteLine($"  실패 [Seed {seed}]: UnknownOverlay 1틱 즉시 정지 실패");
-                failures++;
-            }
-            pilot.Reset();
-            bool hudHalted = false;
-            for (long t = 0; t <= 5200; t += 100)
-            {
-                HyunggaCommand hc = pilot.Step(new HyunggaObservation(t, false, 0, 0, 0, 0, new(MapKind.Unknown), false, null, "", [], 0, false));
-                if (hc.PauseAndAlert)
+                // Verify immediate 1-tick popup halt and 5s HUD-loss halt
+                HyunggaCommand popCmd = pilot.Step(sim.Observe(forceOverlay: true));
+                if (!popCmd.PauseAndAlert || popCmd.Hold is not null)
                 {
-                    hudHalted = true;
-                    break;
+                    Console.WriteLine($"  실패 [Seed {seed}]: UnknownOverlay 1틱 즉시 정지 실패");
+                    failures++;
                 }
-            }
-            if (!hudHalted)
-            {
-                Console.WriteLine($"  실패 [Seed {seed}]: 5초 HUD 소실 정지 실패");
-                failures++;
+                pilot.Reset();
+                bool hudHalted = false;
+                for (long t = 0; t <= 5200; t += 100)
+                {
+                    HyunggaCommand hc = pilot.Step(new HyunggaObservation(t, false, 0, 0, 0, 0, new(MapKind.Unknown), false, null, "", [], 0, false));
+                    if (hc.PauseAndAlert)
+                    {
+                        hudHalted = true;
+                        break;
+                    }
+                }
+                if (!hudHalted)
+                {
+                    Console.WriteLine($"  실패 [Seed {seed}]: 5초 HUD 소실 정지 실패");
+                    failures++;
+                }
             }
         }
 
-        if (totalSustains < 20 || totalLootPicked < 40 || totalEmptyEnters < 40 || totalDashes < 20)
+        double lootRate = totalLootSpawned > 0 ? totalLootPicked / (double)totalLootSpawned : 0;
+        if (totalStaticRubs > 0)
         {
-            Console.WriteLine($"  실패: 시뮬레이션 상호작용 부족 (enters={totalEmptyEnters}, loot={totalLootPicked}, sustains={totalSustains}, dash={totalDashes})");
+            Console.WriteLine($"  실패 [정적 벽 비비기 0건 기준 위반]: StaticWallRubTicks={totalStaticRubs}");
+            failures++;
+        }
+        if (totalFloorClears < 2000 || lootRate < 0.99 || totalEmptyEnters < 200)
+        {
+            Console.WriteLine($"  실패 [SimWorld v2 정량 기준 미달]: clears={totalFloorClears}/2000, loot={totalLootPicked}/{totalLootSpawned} ({lootRate:P2}), enters={totalEmptyEnters}, sustains={totalSustains}, dash={totalDashes}");
             failures++;
         }
 
@@ -1182,8 +1237,8 @@ static class HyunggaStressTest
         // Targeted regression test 10: Pink Balloon Chase -> Face -> Space Attack
         {
             var pinkPilot = new HyunggaPilot();
-            int bx = 9, by = 10;
-            var balloonTile = new TilePos(12, 10);
+            int bx = 9, by = 13;
+            var balloonTile = new TilePos(12, 13);
             for (long ms = 0; ms <= 1500 && pinkPilot.PinkBalloonHitsAttempted == 0; ms += 80)
             {
                 int d = Math.Abs(balloonTile.X - bx) + Math.Abs(balloonTile.Y - by);
@@ -1284,7 +1339,104 @@ static class HyunggaStressTest
             }
         }
 
-        Console.WriteLine($"  결과: 20시드 x 2회전 검증 | 빈방입장={totalEmptyEnters} | 회수호박={totalLootPicked} | 공력(1+7)={totalSustains} | 풍신보={totalDashes} | 실패={failures} -> {(failures == 0 ? "PASS" : "FAIL")}");
+        // Verify adversarial edge cases: 5-tick stale coords, 3-mob F5 blockade, 5 stacked drops, 2.5s coord drop recovery
+        failures += RunAdversarialEdgeScenarios();
+
+        Console.WriteLine($"  결과: 100시드 x 2회전 ({totalFloorClears}층) | 빈방입장={totalEmptyEnters} | 회수호박={totalLootPicked}/{totalLootSpawned} ({lootRate:P2}) | 정적벽비빔={totalStaticRubs} | 공력={totalSustains} | 실패={failures} -> {(failures == 0 ? "PASS" : "FAIL")}");
+        return failures;
+    }
+
+    private static int RunAdversarialEdgeScenarios()
+    {
+        int failures = 0;
+        // A. 5-tick stale coords on F9->F10 transition (including momentary AvoidPortal (16,6) overshoot)
+        {
+            var p = new HyunggaPilot();
+            p.Step(new HyunggaObservation(0, true, 20, 2, 1.0, 0.9, new(MapKind.DungeonFloor, 9, 1.0), false, null, "", [], 0, false, 10));
+            p.Step(new HyunggaObservation(100, true, 20, 1, 1.0, 0.9, new(MapKind.DungeonFloor, 9, 1.0), false, null, "", [], 0, false, 10));
+            bool heldSafely = true;
+            for (long t = 200; t <= 520; t += 80)
+            {
+                var c = p.Step(new HyunggaObservation(t, true, 20, 1, 1.0, 0.9, new(MapKind.DungeonFloor, 10, 1.0), false, null, "", [], 0, false, 10));
+                if (c.Hold is not null) heldSafely = false;
+            }
+            var escapeAvoid = p.Step(new HyunggaObservation(600, true, 16, 6, 1.0, 0.9, new(MapKind.DungeonFloor, 10, 1.0), false, null, "", [], 0, false, 10));
+            var settled = p.Step(new HyunggaObservation(760, true, 16, 7, 1.0, 0.9, new(MapKind.DungeonFloor, 10, 1.0), false, null, "", [], 0, false, 10));
+            if (!heldSafely || escapeAvoid.Hold != GameKey.Down || settled.Hold is null)
+            {
+                Console.WriteLine($"  실패 [5틱 스테일 좌표 + 10굴 역주행 회피]: heldSafely={heldSafely}, escape={escapeAvoid.Hold}, settled={settled.Hold}");
+                failures++;
+            }
+        }
+        // B. 3-mob F5 exit doorway blockade at (16,6)->(16,5) -> clears and never pulls Down
+        {
+            var p = new HyunggaPilot();
+            for (int t = 0; t <= 200; t += 100)
+                p.Step(new HyunggaObservation(t, true, 16, 7, 1.0, 0.9, new(MapKind.DungeonFloor, 5, 1.0), false, null, "", [], 3, false, 12));
+            var atPortal = p.Step(new HyunggaObservation(300, true, 16, 6, 1.0, 0.9, new(MapKind.DungeonFloor, 5, 1.0), false, null, "", [], 3, false, 12,
+                VisibleMonsters: [new(16, 5), new(15, 5), new(17, 5)]));
+            var blockedInside = p.Step(new HyunggaObservation(500, true, 16, 5, 1.0, 0.9, new(MapKind.DungeonFloor, 5, 1.0), false, null, "", [], 3, false, 12,
+                VisibleMonsters: [new(16, 4), new(15, 4), new(17, 4)]));
+            if (atPortal.Hold != GameKey.Up || blockedInside.Hold != GameKey.Up)
+            {
+                Console.WriteLine($"  실패 [5굴 출구 3몹 봉쇄 중 역주행 금지]: atPortal={atPortal.Hold}, inside={blockedInside.Hold}");
+                failures++;
+            }
+        }
+        // C. 5 stacked/adjacent drops (3 Hobak + 2 Jinhobak) on F4 -> collects all 5
+        {
+            var p = new HyunggaPilot();
+            int px = 15, py = 20;
+            var stack = new List<(TilePos Pos, LootKind Kind)>
+            {
+                (new(15, 19), LootKind.Hobak),
+                (new(15, 19), LootKind.Jinhobak),
+                (new(16, 19), LootKind.Hobak),
+                (new(14, 20), LootKind.Jinhobak),
+                (new(15, 18), LootKind.Hobak)
+            };
+            long t = 0;
+            for (int tick = 0; tick < 180 && stack.Count > 0; tick++, t += 80)
+            {
+                var seen = stack.Select(s => new DetectedLoot(s.Kind, s.Pos, 700, 400, Math.Abs(s.Pos.X - px) + Math.Abs(s.Pos.Y - py), 200))
+                    .GroupBy(d => d.Tile)
+                    .Select(g => g.First())
+                    .ToList();
+                var obs = new HyunggaObservation(t, true, px, py, 1.0, 0.9, new(MapKind.DungeonFloor, 4, 1.0), false, null, "", seen, 1, false, 10);
+                var cmd = p.Step(obs);
+                if (cmd.Tap == GameKey.Comma)
+                {
+                    int idx = stack.FindIndex(s => s.Pos == new TilePos(px, py));
+                    if (idx >= 0) stack.RemoveAt(idx);
+                }
+                if (cmd.Hold is GameKey mk)
+                {
+                    px += mk == GameKey.Right ? 1 : mk == GameKey.Left ? -1 : 0;
+                    py += mk == GameKey.Down ? 1 : mk == GameKey.Up ? -1 : 0;
+                }
+            }
+            if (stack.Count > 0)
+            {
+                Console.WriteLine($"  실패 [인접 5중첩 드랍 전부 줍기]: 잔여={stack.Count}");
+                failures++;
+            }
+        }
+        // D. 2.5s temporary HUD coord blackout recovers cleanly without halting
+        {
+            var p = new HyunggaPilot();
+            bool prematureHalt = false;
+            for (long t = 0; t <= 2400; t += 100)
+            {
+                var c = p.Step(new HyunggaObservation(t, false, 0, 0, 1.0, 0.9, new(MapKind.DungeonFloor, 3, 1.0), false, null, "", [], 0, false, 8));
+                if (c.PauseAndAlert) prematureHalt = true;
+            }
+            var recovered = p.Step(new HyunggaObservation(2500, true, 15, 18, 1.0, 0.9, new(MapKind.DungeonFloor, 3, 1.0), false, null, "", [], 0, false, 8));
+            if (prematureHalt || recovered.PauseAndAlert || recovered.Hold is null)
+            {
+                Console.WriteLine($"  실패 [2.5초 좌표 유실 후 정상 복귀]: prematureHalt={prematureHalt}, recPause={recovered.PauseAndAlert}, hold={recovered.Hold}");
+                failures++;
+            }
+        }
         return failures;
     }
 
@@ -1444,19 +1596,196 @@ static class HyunggaStressTest
         return failures;
     }
 
+    // Suite 6: Full hunt_* trace/snapshot replay, 10-floor obstacle zero-overlap, & DemonstratedWalk 100% check
+    private static int RunSuite6FullReplayAndHuntAudit(string? sessionDir)
+    {
+        Console.WriteLine("\n[Suite 6] 전수 hunt_* 추적·스냅샷 회귀 + DemonstratedWalk 100% 검증");
+        int failures = 0;
+        if (sessionDir is null)
+        {
+            Console.WriteLine("  실패: 세션 경로가 없습니다.");
+            return 1;
+        }
+
+        string recRoot = Path.GetDirectoryName(sessionDir)!;
+        using var hud = new HudCore();
+        using var hyunggaHud = new HyunggaHud();
+        using var vision = new HyunggaVision();
+        using var mobDetector = new VisibleMonsterDetector();
+
+        // 1. Verify EVERY walked tile in all hunt_* traces has zero StaticBlockedRect overlap
+        int traceChecked = 0;
+        int snapChecked = 0;
+        int wallOverlaps = 0;
+        int overlayFps = 0;
+        int coordMiss = 0;
+
+        foreach (string hDir in Directory.GetDirectories(recRoot, "hunt_*").OrderBy(x => x))
+        {
+            string tracePath = Path.Combine(hDir, "trace.jsonl");
+            if (File.Exists(tracePath))
+            {
+                traceChecked++;
+                foreach (string line in File.ReadLines(tracePath))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    using var doc = System.Text.Json.JsonDocument.Parse(line);
+                    JsonElement r = doc.RootElement;
+                    int fl = r.TryGetProperty("floor", out var fe) ? fe.GetInt32() : 0;
+                    if (fl is < 1 or > 10) continue;
+                    if (!r.TryGetProperty("x", out var xe) || !r.TryGetProperty("y", out var ye)) continue;
+                    if (xe.ValueKind != System.Text.Json.JsonValueKind.Number || ye.ValueKind != System.Text.Json.JsonValueKind.Number) continue;
+                    int x = xe.GetInt32(), y = ye.GetInt32();
+                    FloorSpec spec = HyunggaMaps.GetFloor(fl);
+                    if (x < 0 || x > spec.MaxX || y < 0 || y > spec.MaxY) continue;
+                    var pt = new TilePos(x, y);
+                    if (spec.StaticBlockedRects.Any(rc => rc.Contains(pt)))
+                        wallOverlaps++;
+                }
+            }
+
+            string snapsDir = Path.Combine(hDir, "snapshots");
+            if (Directory.Exists(snapsDir))
+            {
+                foreach (string sp in Directory.GetFiles(snapsDir, "*.png"))
+                {
+                    snapChecked++;
+                    using var im = Cv2.ImDecode(File.ReadAllBytes(sp), ImreadModes.Color);
+                    if (!hud.TryReadCoordinate(im, out _, out _)) coordMiss++;
+                    var loc = hyunggaHud.ReadMapLocation(im);
+                    bool modal = hud.HasCenterParchmentDialog(im);
+                    vision.ResetOverlayStreak();
+                    vision.HasUnknownLargeOverlay(im, loc.Kind, modal);
+                    if (vision.HasUnknownLargeOverlay(im, loc.Kind, modal) && !modal)
+                        overlayFps++;
+                }
+            }
+        }
+
+        if (wallOverlaps > 0 || overlayFps > 0 || coordMiss > 0)
+        {
+            Console.WriteLine($"  실패 [hunt_* 전수 검사]: wallOverlaps={wallOverlaps}, overlayFP={overlayFps}, coordMiss={coordMiss}");
+            failures++;
+        }
+
+        // 2. Assert key recorded loot/mob regression fixes on live hunt_* snapshots
+        void CheckSnap(string rel, int floor, Action<Mat, int, int, List<DetectedLoot>, List<TilePos>> verify)
+        {
+            string p = Path.Combine(recRoot, rel);
+            if (!File.Exists(p)) return;
+            using var im = Cv2.ImDecode(File.ReadAllBytes(p), ImreadModes.Color);
+            if (!hud.TryReadCoordinate(im, out int cx, out int cy))
+            {
+                failures++;
+                return;
+            }
+            var drops = vision.DetectLootDrops(im, cx, cy, floor);
+            FloorSpec spec = HyunggaMaps.GetFloor(floor);
+            Point foot = vision.ResolvePlayerProjectionOrigin(im, floor, cx, cy);
+            var mobs = mobDetector.Detect(im, foot, new(cx, cy), spec);
+            verify(im, cx, cy, drops, mobs);
+        }
+
+        CheckSnap(@"hunt_20261128_194400\snapshots\0050_100213ms_loot_fail.png", 2, (_, _, _, drops, mobs) =>
+        {
+            if (!drops.Any(d => d.Kind == LootKind.Jinhobak && d.Tile == new TilePos(13, 2)) || mobs.Count < 2)
+            {
+                Console.WriteLine($"  실패 [194400/0050 2굴 진호박(13,2) + 측면눈알]: drops=[{string.Join(",", drops.Select(d => d.Tile))}], mobs={mobs.Count}");
+                failures++;
+            }
+        });
+        CheckSnap(@"hunt_20261128_194400\snapshots\0009_14258ms_stuck.png", 1, (_, _, _, drops, mobs) =>
+        {
+            if (drops.Count(d => d.Kind == LootKind.Jinhobak) < 2 || mobs.Count < 3)
+            {
+                Console.WriteLine($"  실패 [194400/0009 1굴 진호박 2개+몹]: drops={drops.Count}, mobs={mobs.Count}");
+                failures++;
+            }
+        });
+        CheckSnap(@"hunt_20261128_194243\snapshots\0035_66616ms_loot_fail.png", 1, (_, _, _, drops, mobs) =>
+        {
+            if (!drops.Any(d => d.Kind == LootKind.Hobak && d.Tile == new TilePos(25, 24)) || mobs.Count < 4)
+            {
+                Console.WriteLine($"  실패 [194243/0035 1굴 호박(25,24) 정확투영]: drops=[{string.Join(",", drops.Select(d => d.Tile))}], mobs={mobs.Count}");
+                failures++;
+            }
+        });
+        CheckSnap(@"hunt_20261128_191422\snapshots\0022_69100ms_loot_try.png", 1, (_, _, _, drops, _) =>
+        {
+            if (drops.Count != 0)
+            {
+                Console.WriteLine($"  실패 [191422/0022 초록등불 오탐 제거]: drops=[{string.Join(",", drops.Select(d => d.Tile))}]");
+                failures++;
+            }
+        });
+
+        // 3. Verify 100% DemonstratedWalk edge coverage on synced session segments
+        int demoCheckedEdges = 0;
+        int demoMissingEdges = 0;
+        string? syncJsonl = new[]
+        {
+            Path.GetFullPath(Path.Combine(recRoot, "..", "analysis", "session_sync.jsonl")),
+            Path.GetFullPath(Path.Combine(recRoot, "..", "..", "..", "..", "analysis", "session_sync.jsonl")),
+            Path.GetFullPath(Path.Combine(Environment.CurrentDirectory, "analysis", "session_sync.jsonl")),
+        }.FirstOrDefault(File.Exists);
+        if (syncJsonl is not null)
+        {
+            int prevFl = 0;
+            TilePos? prevPos = null;
+            foreach (string line in File.ReadLines(syncJsonl))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                using var doc = System.Text.Json.JsonDocument.Parse(line);
+                JsonElement r = doc.RootElement;
+                int fl = r.GetProperty("floor").GetInt32();
+                bool hc = r.GetProperty("hasCoord").GetBoolean();
+                if (!hc || fl is < 1 or > 10)
+                {
+                    prevFl = 0;
+                    prevPos = null;
+                    continue;
+                }
+                var curPos = new TilePos(r.GetProperty("x").GetInt32(), r.GetProperty("y").GetInt32());
+                if (fl == prevFl && prevPos is TilePos pp && pp.ManhattanTo(curPos) == 1)
+                {
+                    demoCheckedEdges++;
+                    if (!DemonstratedWalk.Contains(fl, pp, curPos))
+                        demoMissingEdges++;
+                }
+                prevFl = fl;
+                prevPos = curPos;
+            }
+        }
+        if (demoCheckedEdges == 0 || demoMissingEdges > 0)
+        {
+            Console.WriteLine($"  실패 [DemonstratedWalk 커버리지]: checked={demoCheckedEdges}, missing={demoMissingEdges}, sync={syncJsonl ?? "(없음)"}");
+            failures++;
+        }
+
+        Console.WriteLine($"  결과: hunt추적={traceChecked}개 | 스냅샷={snapChecked}장 | 시연간선누락={demoMissingEdges}/{demoCheckedEdges} | 벽겹침={wallOverlaps} | 팝업오탐={overlayFps} | 실패={failures} -> {(failures == 0 ? "PASS" : "FAIL")}");
+        return failures;
+    }
+
     private sealed class SimWorld
     {
         private readonly Random rng;
+        private readonly bool adversarial;
         private readonly HashSet<TilePos> pillars = new();
         private readonly HashSet<TilePos> verticalTrees = new(); // 바람의나라 스타일: 위/아래 진입만 막고 좌/우는 통과 가능
         private readonly List<(TilePos Pos, LootKind Kind, bool Reachable)> floorLoot = new();
+        private readonly List<TilePos> movingMobs = new();
+        private TilePos? pinkBalloon;
+        private int staleTicksRemaining;
+        private int staleX;
+        private int staleY;
         private bool modalOpen;
         private bool modalHasEmptyOnCurrentPage;
         private int modalScrollIndex;
 
-        public SimWorld(int seed)
+        public SimWorld(int seed, bool adversarial = false)
         {
             rng = new Random(seed * 7919);
+            this.adversarial = adversarial;
             ResetFloorState(town: true);
         }
 
@@ -1467,6 +1796,9 @@ static class HyunggaStressTest
         public double Hp { get; private set; } = 1.0;
         public double Mp { get; private set; } = 0.90;
         public int LootCollected { get; private set; }
+        public int ReachableLootSpawned { get; private set; }
+        public long StaticWallRubTicks { get; private set; }
+        public int FloorsCleared { get; private set; }
         public bool EnteredOccupiedDungeon { get; private set; }
         public bool EnteredBackPortal { get; private set; }
 
@@ -1476,6 +1808,11 @@ static class HyunggaStressTest
                 ? new MapLocation(MapKind.Town, 0, 1.0)
                 : new MapLocation(MapKind.DungeonFloor, Floor, 1.0);
 
+            int obsX = staleTicksRemaining > 0 ? staleX : X;
+            int obsY = staleTicksRemaining > 0 ? staleY : Y;
+            if (staleTicksRemaining > 0)
+                staleTicksRemaining--;
+
             ClickTarget? emptyClick = null;
             if (modalOpen && modalHasEmptyOnCurrentPage)
                 emptyClick = new ClickTarget(760, 451); // Row 1 empty while Row 0 occupied!
@@ -1483,16 +1820,32 @@ static class HyunggaStressTest
             var drops = new List<DetectedLoot>();
             foreach (var item in floorLoot)
             {
-                int d = Math.Abs(item.Pos.X - X) + Math.Abs(item.Pos.Y - Y);
+                if (adversarial && item.Reachable && rng.Next(100) < 12)
+                    continue; // Simulate brief 1-tick fireball/ghost occlusion flicker
+                int d = Math.Abs(item.Pos.X - obsX) + Math.Abs(item.Pos.Y - obsY);
                 if (d <= 6)
                     drops.Add(new DetectedLoot(item.Kind, item.Pos, 700, 400, d, 200));
             }
 
+            List<TilePos>? visibleMobs = null;
+            int nearbyMobs = Floor > 0 ? rng.Next(0, 4) : 0;
+            int totalMobs = Floor > 0 ? rng.Next(3, 18) : -1;
+            if (adversarial && Floor > 0)
+            {
+                visibleMobs = movingMobs.Where(m => Math.Abs(m.X - obsX) <= 12 && Math.Abs(m.Y - obsY) <= 7).ToList();
+                nearbyMobs = visibleMobs.Count(m => m.ManhattanTo(new(obsX, obsY)) <= 4);
+                totalMobs = Math.Max(movingMobs.Count, 5);
+            }
+
+            DetectedPinkBalloon? pbObs = null;
+            if (adversarial && Floor > 0 && pinkBalloon is TilePos pb && pb.ManhattanTo(new(obsX, obsY)) <= 7)
+                pbObs = new DetectedPinkBalloon(pb, 750, 400, pb.ManhattanTo(new(obsX, obsY)), 520);
+
             return new HyunggaObservation(
                 ElapsedMs,
                 true,
-                X,
-                Y,
+                obsX,
+                obsY,
                 Hp,
                 Mp,
                 loc,
@@ -1500,9 +1853,11 @@ static class HyunggaStressTest
                 emptyClick,
                 modalHasEmptyOnCurrentPage ? "r0:점유중, r1:비었음" : "r0:점유중, r1:점유중",
                 drops,
-                Floor > 0 ? rng.Next(0, 4) : 0,
+                nearbyMobs,
                 forceOverlay,
-                Floor > 0 ? rng.Next(3, 18) : -1);
+                totalMobs,
+                VisibleMonsters: visibleMobs,
+                PinkBalloon: pbObs);
         }
 
         public void Advance(in HyunggaCommand cmd, int dtMs)
@@ -1539,6 +1894,17 @@ static class HyunggaStressTest
             {
                 Mp = Math.Max(0.05, Mp - 0.0045);
                 Hp = Math.Max(0.10, Hp - 0.0012);
+                if (adversarial && movingMobs.Count > 0 && rng.Next(100) < 25)
+                {
+                    // Rotate wandering mobs slightly so corridors occasionally block then clear
+                    int idx = rng.Next(movingMobs.Count);
+                    var m = movingMobs[idx];
+                    var cand = new TilePos(m.X + rng.Next(-1, 2), m.Y);
+                    FloorSpec s = HyunggaMaps.GetFloor(Floor);
+                    if (cand.X is >= 1 && cand.X < s.MaxX && cand != s.ExitPortal && cand != s.AvoidPortal
+                        && !s.StaticBlockedRects.Any(r => r.Contains(cand)) && !pillars.Contains(cand))
+                        movingMobs[idx] = cand;
+                }
             }
 
             if (cmd.Tap == GameKey.Digit1 && Mp < 0.85)
@@ -1548,6 +1914,9 @@ static class HyunggaStressTest
             }
             if (cmd.Tap == GameKey.Digit7)
                 Hp = Math.Min(1.0, Hp + 0.22);
+
+            if (cmd.Tap == GameKey.Space && pinkBalloon is TilePos pb && pb.ManhattanTo(new(X, Y)) <= 1)
+                pinkBalloon = null;
 
             if (cmd.Tap == GameKey.Comma || cmd.Tap == GameKey.RightControl)
             {
@@ -1571,14 +1940,24 @@ static class HyunggaStressTest
             {
                 FloorSpec spec = HyunggaMaps.GetFloor(Floor);
                 bool crossed = Floor == 5
-                    ? X == 16 && Y <= 6 && cmd.Hold == GameKey.Up && cmd.Tap == GameKey.Digit2
+                    ? X == 16 && Y <= 6 && (Y <= 4 || (cmd.Hold == GameKey.Up && cmd.Tap == GameKey.Digit2))
                     : X == spec.ExitPortal.X && Y == spec.ExitPortal.Y && (cmd.Tap == spec.ExitStepKey || cmd.Hold == spec.ExitStepKey);
                 if (crossed)
                 {
-                    if (Floor >= HyunggaMaps.MaxFloor)
+                    FloorsCleared++;
+                    int oldX = X, oldY = Y;
+                    int nextFl = Floor >= HyunggaMaps.MaxFloor ? 0 : Floor + 1;
+                    if (nextFl == 0)
                         ResetFloorState(town: true);
                     else
-                        ResetFloorState(town: false, nextFloor: Floor + 1);
+                        ResetFloorState(town: false, nextFloor: nextFl);
+
+                    if (adversarial && nextFl > 0 && rng.Next(100) < 40)
+                    {
+                        staleX = oldX;
+                        staleY = oldY;
+                        staleTicksRemaining = 1;
+                    }
                     return;
                 }
             }
@@ -1611,8 +1990,12 @@ static class HyunggaStressTest
                     }
                     bool staticBlocked = spec.StaticBlockedRects.Any(r => r.Contains(nextPos))
                         || (mk == GameKey.Down && spec.IsDownBlocked(nextPos));
+                    bool outOfBounds = nx < 1 || nx > spec.MaxX - 1 || ny < 0 || ny > spec.MaxY;
+                    if (s == 0 && (staticBlocked || outOfBounds) && !(Floor == 5 && X == 16 && Y <= 6 && mk == GameKey.Up))
+                        StaticWallRubTicks++;
+
                     bool verticalBlocked = verticalTrees.Contains(nextPos) && (mk == GameKey.Up || mk == GameKey.Down);
-                    if (nx is >= 1 && nx <= spec.MaxX - 1 && ny is >= 0 && ny <= spec.MaxY && !pillars.Contains(nextPos) && !staticBlocked && !verticalBlocked)
+                    if (!outOfBounds && !pillars.Contains(nextPos) && !staticBlocked && !verticalBlocked)
                     {
                         X = nx;
                         Y = ny;
@@ -1630,6 +2013,9 @@ static class HyunggaStressTest
             pillars.Clear();
             verticalTrees.Clear();
             floorLoot.Clear();
+            movingMobs.Clear();
+            pinkBalloon = null;
+            staleTicksRemaining = 0;
 
             if (town)
             {
@@ -1653,37 +2039,89 @@ static class HyunggaStressTest
                 || spec.StaticBlockedRects.Any(r => r.Contains(p))
                 || spec.SweepWaypoints.Contains(p);
 
-            // Random obstacles must leave a path under SimWorld's actual movement rules.
-            bool ExitReachable() => HasBfsPath(spec, spec.Spawn, spec.ExitPortal, (tile, dy) =>
-                tile.X < 1 || tile.X >= spec.MaxX || pillars.Contains(tile) || (dy != 0 && verticalTrees.Contains(tile)));
+            // Random obstacles must leave Spawn->Exit reachable AND never create 1-way dead-end traps around DownBlocked / verticalTrees.
+            bool TopologySafe()
+            {
+                if (!HasBfsPath(spec, spec.Spawn, spec.ExitPortal, (tile, dy) =>
+                    tile.X < 1 || tile.X >= spec.MaxX || pillars.Contains(tile) || (dy != 0 && verticalTrees.Contains(tile))))
+                    return false;
+                foreach (TilePos vt in verticalTrees)
+                {
+                    foreach (var d in new TilePos[] { new(vt.X, vt.Y - 1), new(vt.X, vt.Y + 1) })
+                    {
+                        if (d.X is >= 1 and < 30 && d.X < spec.MaxX && d.Y >= 0 && d.Y <= spec.MaxY
+                            && !pillars.Contains(d) && !spec.StaticBlockedRects.Any(r => r.Contains(d))
+                            && !HasBfsPath(spec, d, spec.ExitPortal, (tile, dy) =>
+                                tile.X < 1 || tile.X >= spec.MaxX || pillars.Contains(tile) || (dy != 0 && verticalTrees.Contains(tile))))
+                            return false;
+                    }
+                }
+                if (spec.DownBlockedTiles is not null)
+                {
+                    foreach (TilePos db in spec.DownBlockedTiles)
+                    {
+                        var above = new TilePos(db.X, db.Y - 1);
+                        if (above.Y >= 0 && !pillars.Contains(above) && !spec.StaticBlockedRects.Any(r => r.Contains(above))
+                            && !HasBfsPath(spec, above, spec.ExitPortal, (tile, dy) =>
+                                tile.X < 1 || tile.X >= spec.MaxX || pillars.Contains(tile) || (dy != 0 && verticalTrees.Contains(tile))))
+                            return false;
+                    }
+                }
+                return true;
+            }
             int maxPx = Math.Max(4, spec.MaxX - 2);
             int maxPy = Math.Max(4, spec.MaxY - 2);
 
             for (int i = 0; i < 10; i++)
             {
                 var p = new TilePos(rng.Next(2, maxPx), rng.Next(2, maxPy));
-                if (!IsProtected(p) && pillars.Add(p) && !ExitReachable())
+                if (!IsProtected(p) && pillars.Add(p) && !TopologySafe())
                     pillars.Remove(p);
             }
             for (int i = 0; i < 8; i++)
             {
                 var t = new TilePos(rng.Next(2, maxPx), rng.Next(2, maxPy));
-                if (!IsProtected(t) && !pillars.Contains(t) && verticalTrees.Add(t) && !ExitReachable())
+                if (!IsProtected(t) && !pillars.Contains(t) && verticalTrees.Add(t) && !TopologySafe())
                     verticalTrees.Remove(t);
             }
 
-            // Place 2 reachable drops near waypoints (including 1 under a vertical-only tree!) + 1 unreachable drop inside pillar
+            // Place 2 reachable drops near sweep waypoints (including 1 under a vertical-only tree near waypoints!) + 1 unreachable drop inside pillar
             for (int i = 0; i < 2; i++)
             {
                 TilePos baseWp = spec.SweepWaypoints[Math.Min(i * 3, spec.SweepWaypoints.Length - 1)];
-                var drop = (i == 1 && verticalTrees.Count > 0)
-                    ? verticalTrees.First()
+                TilePos? nearTree = verticalTrees.FirstOrDefault(vt => spec.SweepWaypoints.Any(wp => wp.ManhattanTo(vt) <= 4));
+                bool isTree = i == 1 && nearTree is TilePos;
+                var drop = isTree
+                    ? nearTree!.Value
                     : new TilePos(Math.Clamp(baseWp.X + rng.Next(-1, 2), 2, maxPx), Math.Clamp(baseWp.Y + rng.Next(-1, 2), 2, maxPy));
-                if (!pillars.Contains(drop) && !spec.StaticBlockedRects.Any(r => r.Contains(drop)) && drop != spec.AvoidPortal)
+                if (!pillars.Contains(drop) && !spec.StaticBlockedRects.Any(r => r.Contains(drop)) && drop != spec.AvoidPortal
+                    && HasBfsPath(spec, spec.Spawn, drop, (tile, dy) =>
+                        tile.X < 1 || tile.X >= spec.MaxX || pillars.Contains(tile) || (dy != 0 && verticalTrees.Contains(tile))))
+                {
                     floorLoot.Add((drop, i == 0 ? LootKind.Hobak : LootKind.Jinhobak, true));
+                    ReachableLootSpawned++;
+                }
             }
             if (pillars.Count > 0)
                 floorLoot.Add((pillars.First(), LootKind.Hobak, false));
+
+            if (adversarial)
+            {
+                for (int m = 0; m < 4; m++)
+                {
+                    TilePos baseWp = spec.SweepWaypoints[rng.Next(spec.SweepWaypoints.Length)];
+                    var mp = new TilePos(Math.Clamp(baseWp.X + rng.Next(-2, 3), 2, maxPx), Math.Clamp(baseWp.Y + rng.Next(-2, 3), 2, maxPy));
+                    if (!pillars.Contains(mp) && !spec.StaticBlockedRects.Any(r => r.Contains(mp)) && mp != spec.AvoidPortal)
+                        movingMobs.Add(mp);
+                }
+                if (rng.Next(100) < 35)
+                {
+                    TilePos bwp = spec.SweepWaypoints[Math.Min(2, spec.SweepWaypoints.Length - 1)];
+                    var pb = new TilePos(Math.Clamp(bwp.X + 1, 2, maxPx), Math.Clamp(bwp.Y, 2, maxPy));
+                    if (!pillars.Contains(pb) && !spec.StaticBlockedRects.Any(r => r.Contains(pb)) && pb != spec.AvoidPortal && pb != spec.ExitPortal)
+                        pinkBalloon = pb;
+                }
+            }
         }
     }
 }

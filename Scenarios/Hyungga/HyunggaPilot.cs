@@ -64,9 +64,11 @@ sealed class HyunggaPilot
 
     // Movement / directional-edge BFS detour state
     private readonly Dictionary<(TilePos From, GameKey Dir), long> blockedEdgesUntilMs = new();
+    private readonly Dictionary<(TilePos From, GameKey Dir), int> blockedEdgeStrikes = new();
     private TilePos? lastSteerFrom;
     private GameKey? lastSteerDir;
     private long lastSteerProgressMs;
+    private long sameTileSinceMs;
     private long waypointStartedMs;
 
     // MP/HP sustain state
@@ -77,6 +79,7 @@ sealed class HyunggaPilot
     // Loot state
     private TilePos? activeLootTarget;
     private LootKind activeLootKind = LootKind.Hobak;
+    private int activeLootBestDist = int.MaxValue;
     private long lootLastTickMs;
     private long lootLastSeenMs;
     private long lootChaseWallStartMs;
@@ -106,6 +109,7 @@ sealed class HyunggaPilot
     private long clusterChaseStartedMs;
     private long clusterCooldownUntilMs;
     private long nextPortalNudgeMs;
+    private bool committedExitDoorway;
     private long floorEnteredMs;
     private long? lowMonstersSinceMs;
     private long lastDashMs = -10000;
@@ -138,15 +142,18 @@ sealed class HyunggaPilot
         pendingFloorStreak = 0;
         pendingFloorSinceMs = 0;
         blockedEdgesUntilMs.Clear();
+        blockedEdgeStrikes.Clear();
         lastSteerFrom = null;
         lastSteerDir = null;
         lastSteerProgressMs = 0;
+        sameTileSinceMs = 0;
         waypointStartedMs = 0;
         lastDigit1Ms = -10000;
         healBurstRemaining = 0;
         nextHealTapMs = 0;
         activeLootTarget = null;
         activeLootKind = LootKind.Hobak;
+        activeLootBestDist = int.MaxValue;
         lootLastTickMs = 0;
         lootLastSeenMs = 0;
         lootAbsentSinceMs = null;
@@ -173,6 +180,7 @@ sealed class HyunggaPilot
         clusterCooldownUntilMs = 0;
         clusterBlacklistUntilMs.Clear();
         nextPortalNudgeMs = 0;
+        committedExitDoorway = false;
         floorEnteredMs = 0;
         lowMonstersSinceMs = null;
         lastDashMs = -10000;
@@ -275,22 +283,30 @@ sealed class HyunggaPilot
 
         FloorSpec spec = HyunggaMaps.GetFloor(currentFloor);
         long now = obs.ElapsedMs;
-        // On floor 5 (16,6) is the recorded dash start. The next coordinate after
-        // Up + Digit2 is floor 6 (22,27); walking back to the start cancels the exit.
-        if (currentFloor == 5 && here.X == spec.ExitPortal.X && here.Y <= spec.ExitPortal.Y
-            && waypointIndex >= spec.ExitApproachIndex)
+        // Generalized doorway/tunnel exit commitment: engage ONLY after actually reaching ExitPortal,
+        // then stay committed going north without ever reversing South if stepping into (ExitPortal.X, Y-1..3).
+        if (here == spec.ExitPortal && waypointIndex >= spec.ExitApproachIndex)
+            committedExitDoorway = true;
+        else if (here.X != spec.ExitPortal.X || here.Y > spec.ExitPortal.Y || waypointIndex < spec.ExitApproachIndex)
+            committedExitDoorway = false;
+
+        if (committedExitDoorway && here.X == spec.ExitPortal.X && here.Y <= spec.ExitPortal.Y && here.Y >= spec.ExitPortal.Y - 3)
         {
-            Phase = PilotPhase.HuntFloor;
-            waypointIndex = spec.SweepWaypoints.Length - 1;
-            prevCoord = here;
-            activeLootTarget = null;
-            GameKey? dash = null;
-            if (now >= nextPortalNudgeMs)
+            if (currentFloor == 5 || (here.Y < spec.ExitPortal.Y && spec.ExitStepKey == GameKey.Up))
             {
-                dash = GameKey.Digit2;
-                nextPortalNudgeMs = now + 750;
+                Phase = PilotPhase.HuntFloor;
+                waypointIndex = spec.SweepWaypoints.Length - 1;
+                prevCoord = here;
+                activeLootTarget = null;
+                GameKey? dash = null;
+                if (currentFloor == 5 && now >= nextPortalNudgeMs)
+                {
+                    dash = GameKey.Digit2;
+                    nextPortalNudgeMs = now + 750;
+                }
+                return new(GameKey.Up, dash, null, false, null,
+                    currentFloor == 5 ? "5굴 북쪽 출구 접근 (↑ 유지·풍신보)" : $"{currentFloor}굴 출구 문턱 계속 직진(↑)");
             }
-            return new(GameKey.Up, dash, null, false, null, "5굴 북쪽 출구 접근 (↑ 유지·풍신보)");
         }
         if (here == spec.ExitPortal && currentFloor != 5)
         {
@@ -371,6 +387,8 @@ sealed class HyunggaPilot
         waypointIndex = freshEntry ? 0 : ChooseBestStartWaypointIndex(spec, here);
         waypointStartedMs = nowMs;
         activeLootTarget = null;
+        activeLootKind = LootKind.Hobak;
+        activeLootBestDist = int.MaxValue;
         lootLastTickMs = 0;
         lootLastSeenMs = 0;
         lootAbsentSinceMs = null;
@@ -380,9 +398,11 @@ sealed class HyunggaPilot
         lootShiftStreak = 0;
         lootEffortMs.Clear();
         blockedEdgesUntilMs.Clear();
+        blockedEdgeStrikes.Clear();
         lastSteerFrom = null;
         lastSteerDir = null;
         lastSteerProgressMs = nowMs;
+        sameTileSinceMs = nowMs;
         lastFacingDir = null;
         pinkChaseStartedMs = 0;
         pinkCooldownUntilMs = 0;
@@ -394,6 +414,7 @@ sealed class HyunggaPilot
         clusterCooldownUntilMs = 0;
         clusterBlacklistUntilMs.Clear();
         nextPortalNudgeMs = 0;
+        committedExitDoorway = false;
         floorEnteredMs = nowMs;
         lowMonstersSinceMs = null;
         lastDashMs = nowMs - 2500;
@@ -502,11 +523,20 @@ sealed class HyunggaPilot
             return new(stepOff, null, null, false, null, $"{currentFloor}굴 역주행 포탈 이탈");
         }
 
-        // Finish the last steps before reacting to drops from the departing room.
-        if (waypointIndex >= spec.ExitApproachIndex && here.ManhattanTo(spec.ExitPortal) <= 2)
+        long nowMs = obs.ElapsedMs;
+        // Finish the last steps toward the portal unless an unblacklisted drop is right nearby and we aren't stalled.
+        bool hasNearbyUnblacklistedDrop = activeLootTarget is not null
+            || obs.LootDrops.Any(d => !IsBlacklisted(currentFloor, d.Tile, nowMs)
+                && d.Tile != spec.AvoidPortal
+                && d.Tile != spec.ExitPortal
+                && !IsStaticBlocked(d.Tile, spec.StaticBlockedRects)
+                && d.Tile.ManhattanTo(here) <= 4);
+        bool exitingTooSlow = waypointIndex == spec.SweepWaypoints.Length - 1 && nowMs - waypointStartedMs > 5000;
+        if (waypointIndex >= spec.ExitApproachIndex && here.ManhattanTo(spec.ExitPortal) <= 2
+            && (!hasNearbyUnblacklistedDrop || exitingTooSlow))
         {
             waypointIndex = spec.SweepWaypoints.Length - 1;
-            GameKey? move = SteerTowards(here, spec.ExitPortal, spec, obs.AdjacentMonsters, obs.ElapsedMs);
+            GameKey? move = SteerTowards(here, spec.ExitPortal, spec, obs.AdjacentMonsters, nowMs);
             return new(move, null, null, false, null, $"{currentFloor}굴 출구 접근");
         }
 
@@ -561,14 +591,27 @@ sealed class HyunggaPilot
             }
             else
             {
+                int curDist = here.ManhattanTo(targetTile);
                 long rawDelta = lootLastTickMs > 0 ? Math.Clamp(obs.ElapsedMs - lootLastTickMs, 0, 250) : 80;
                 lootLastTickMs = obs.ElapsedMs;
-                long weightedDelta = obs.NearbyMonsters >= 2 ? Math.Max(20, (rawDelta * 4) / 10) : rawDelta;
                 var effortKey = (currentFloor, targetTile);
-                long totalEffort = lootEffortMs.GetValueOrDefault(effortKey) + weightedDelta;
-                lootEffortMs[effortKey] = totalEffort;
+                long totalEffort;
+                if (curDist < activeLootBestDist)
+                {
+                    // Reset stagnant chase timer whenever we actively close Manhattan distance toward the drop.
+                    activeLootBestDist = curDist;
+                    lootChaseWallStartMs = obs.ElapsedMs;
+                    totalEffort = 0;
+                    lootEffortMs[effortKey] = 0;
+                }
+                else
+                {
+                    long weightedDelta = obs.NearbyMonsters >= 2 ? Math.Max(20, (rawDelta * 4) / 10) : rawDelta;
+                    totalEffort = lootEffortMs.GetValueOrDefault(effortKey) + weightedDelta;
+                    lootEffortMs[effortKey] = totalEffort;
+                }
 
-                if (totalEffort >= 5500 || (lootChaseWallStartMs > 0 && obs.ElapsedMs - lootChaseWallStartMs >= 9000))
+                if (totalEffort >= 5000 || (lootChaseWallStartMs > 0 && obs.ElapsedMs - lootChaseWallStartMs >= 10000))
                 {
                     BlacklistLoot(currentFloor, targetTile, obs.ElapsedMs + 180_000, countFailure: true);
                     activeLootTarget = null;
@@ -640,8 +683,8 @@ sealed class HyunggaPilot
                 else
                 {
                     GameKey? clusterMove = SteerTowards(here, target, spec, obs.AdjacentMonsters, obs.ElapsedMs);
-                    if (obs.VisibleMonsters is not null && (clusterMove is not GameKey direction
-                        || StepTile(here, direction).ManhattanTo(target) >= here.ManhattanTo(target)))
+                    int bfsPath = clusterMove is not null ? FindPathLengthBfs(here, target, spec, obs.ElapsedMs, maxDist: 14) : -1;
+                    if (obs.VisibleMonsters is not null && (clusterMove is null || bfsPath < 0))
                     {
                         BlacklistCluster(target, obs.ElapsedMs + 10_000);
                         activeClusterTarget = null;
@@ -649,6 +692,7 @@ sealed class HyunggaPilot
                     }
                     else
                     {
+                        waypointStartedMs = obs.ElapsedMs;
                         lastFacingDir = clusterMove;
                         return new HyunggaCommand(clusterMove, null, null, false, null, $"{currentFloor}굴 몹 무리 접근 {here}->{target}");
                     }
@@ -685,12 +729,18 @@ sealed class HyunggaPilot
         }
 
         // Priority 3: Advance floor sweep waypoints -> exit portal.
-        while (waypointIndex < spec.SweepWaypoints.Length - 1
-            && (here == spec.SweepWaypoints[waypointIndex]
-                || obs.ElapsedMs - waypointStartedMs > 11000))
+        while (waypointIndex < spec.SweepWaypoints.Length - 1)
         {
-            waypointIndex++;
-            waypointStartedMs = obs.ElapsedMs;
+            TilePos curWp = spec.SweepWaypoints[waypointIndex];
+            bool intermediateReached = waypointIndex < spec.ExitApproachIndex
+                && here.ManhattanTo(curWp) <= 1 && spec.HasClearSight(here, curWp);
+            if (here == curWp || intermediateReached || obs.ElapsedMs - waypointStartedMs > 12000)
+            {
+                waypointIndex++;
+                waypointStartedMs = obs.ElapsedMs;
+                continue;
+            }
+            break;
         }
 
         TilePos wp = spec.SweepWaypoints[waypointIndex];
@@ -868,6 +918,7 @@ sealed class HyunggaPilot
                 lootLastSeenMs = lootChaseWallStartMs = obs.ElapsedMs;
                 activeLootTarget = here;
                 activeLootKind = best.Value.Kind;
+                activeLootBestDist = 0;
                 lootTapsOnTile = 0;
                 lootShiftCandidate = null;
                 lootShiftStreak = 0;
@@ -877,8 +928,21 @@ sealed class HyunggaPilot
 
             if (existing != best.Value.Tile && existing.ManhattanTo(best.Value.Tile) <= 1)
             {
-                // Snap to the updated observation after 2 consistent ticks when standing still or initial tile is walled.
-                if (prevCoord == here || IsStaticBlocked(existing, spec.StaticBlockedRects))
+                // Snap immediately if existing was walled, or after 2 consistent ticks when standing still.
+                bool existingBlocked = IsStaticBlocked(existing, spec.StaticBlockedRects);
+                if (existingBlocked && !IsStaticBlocked(best.Value.Tile, spec.StaticBlockedRects))
+                {
+                    lootLastSeenMs = lootChaseWallStartMs = obs.ElapsedMs;
+                    activeLootTarget = best.Value.Tile;
+                    activeLootKind = best.Value.Kind;
+                    activeLootBestDist = here.ManhattanTo(best.Value.Tile);
+                    lootTapsOnTile = 0;
+                    lootShiftCandidate = null;
+                    lootShiftStreak = 0;
+                    matched = best;
+                    return true;
+                }
+                if (prevCoord == here || existingBlocked)
                 {
                     lootShiftStreak = lootShiftCandidate == best.Value.Tile ? lootShiftStreak + 1 : 1;
                     lootShiftCandidate = best.Value.Tile;
@@ -887,6 +951,7 @@ sealed class HyunggaPilot
                         lootLastSeenMs = lootChaseWallStartMs = obs.ElapsedMs;
                         activeLootTarget = best.Value.Tile;
                         activeLootKind = best.Value.Kind;
+                        activeLootBestDist = here.ManhattanTo(best.Value.Tile);
                         lootTapsOnTile = 0;
                         lootShiftCandidate = null;
                         lootShiftStreak = 0;
@@ -916,6 +981,7 @@ sealed class HyunggaPilot
             lootLastSeenMs = obs.ElapsedMs;
             activeLootTarget = best.Value.Tile;
             activeLootKind = best.Value.Kind;
+            activeLootBestDist = here.ManhattanTo(best.Value.Tile);
             lootLastTickMs = obs.ElapsedMs;
             lootChaseWallStartMs = obs.ElapsedMs;
             lootTapsOnTile = 0;
@@ -983,21 +1049,28 @@ sealed class HyunggaPilot
         if (lastSteerFrom == from && lastSteerDir is GameKey prevDir)
         {
             long stuckThresholdMs = closeMonsters >= 1 ? 550 : 380;
-            if (nowMs - lastSteerProgressMs >= stuckThresholdMs)
+            if (nowMs - lastSteerProgressMs >= stuckThresholdMs || nowMs - sameTileSinceMs >= stuckThresholdMs + 280)
             {
-                long ttl = closeMonsters >= 1 ? 15_000 : 25_000;
+                int strikes = blockedEdgeStrikes.GetValueOrDefault((from, prevDir)) + 1;
+                blockedEdgeStrikes[(from, prevDir)] = strikes;
+                long ttl = closeMonsters >= 1 ? Math.Min(15_000, 5_000L * strikes) : Math.Min(20_000, 8_000L * strikes);
                 blockedEdgesUntilMs[(from, prevDir)] = nowMs + ttl;
                 StuckDetoursTriggered++;
                 lastSteerProgressMs = nowMs;
+                sameTileSinceMs = nowMs;
             }
         }
         else
         {
             if (lastSteerFrom is TilePos previous && lastSteerDir is GameKey successful
                 && StepTile(previous, successful) == from)
+            {
                 blockedEdgesUntilMs.Remove((previous, successful));
+                blockedEdgeStrikes.Remove((previous, successful));
+            }
             lastSteerFrom = from;
             lastSteerProgressMs = nowMs;
+            sameTileSinceMs = nowMs;
         }
 
         GameKey? nextDir = FindNextStep(from, to, spec, nowMs);
@@ -1080,8 +1153,8 @@ sealed class HyunggaPilot
                 if (blockedEdgesUntilMs.TryGetValue((node.Tile, dir), out long until) && until > nowMs)
                 {
                     if (!retryObstructions) continue;
-                    // If every route has a temporary obstruction, prefer older and fewer obstructions.
-                    cost += 100 + (int)((until - nowMs) / 250);
+                    // Use deterministic strike penalty rather than wall-clock modulo so blocked routes do not oscillate.
+                    cost += 100 + Math.Min(40, blockedEdgeStrikes.GetValueOrDefault((node.Tile, dir)) * 6);
                 }
                 if (costs.TryGetValue(next, out int old) && cost >= old)
                     continue;
@@ -1100,7 +1173,8 @@ sealed class HyunggaPilot
             if (IsEdgeBlocked(cur, dir, nowMs) || IsStaticEdgeBlocked(cur, dir, spec))
                 return false;
             TilePos next = StepTile(cur, dir);
-            if (next.X < 1 || next.X > spec.MaxX - 1 || next.Y < 0 || next.Y > spec.MaxY)
+            if (next.X < 1 || next.X > spec.MaxX - 1 || next.Y < 0 || next.Y > spec.MaxY
+                || IsStaticEdgeBlocked(cur, dir, spec))
                 return false;
             if (next == spec.ExitPortal || next == spec.AvoidPortal)
                 return false;

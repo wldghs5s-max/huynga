@@ -197,8 +197,7 @@ static class HyunggaRunner
                 var here = new TilePos(cx, cy);
                 FloorSpec spec = HyunggaMaps.GetFloor(scanFloor);
                 List<TilePos> visible = !parchmentModal && hasCoord && mapLoc.Kind == MapKind.DungeonFloor
-                    ? monsters.Detect(norm, vision.TryLocatePlayerFoot(norm,
-                        HyunggaVision.ComputeExactPlayerFoot(scanFloor, cx, cy)), here, spec)
+                    ? monsters.Detect(norm, vision.ResolvePlayerProjectionOrigin(norm, scanFloor, cx, cy), here, spec)
                     : [];
                 int nearby = visible.Count(m => here.ManhattanTo(m) <= 5 && spec.HasClearSight(here, m));
                 int adjacent = visible.Count(m => here.ManhattanTo(m) <= 2 && spec.HasClearSight(here, m));

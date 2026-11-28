@@ -32,14 +32,20 @@ sealed class HyunggaVision : IDisposable
     private readonly Mat haloMask = new();
     private readonly Mat purpleMask = new();
     private readonly Mat purpleBrightMask = new();
+    private readonly Mat purpleDimMask = new();
     private readonly Mat carrotMask = new();
     private readonly Mat hobakCore = new();
+    private readonly Mat jinhobakCore = new();
 
     public HyunggaVision()
     {
         using var bgr = Cv2.ImDecode(File.ReadAllBytes(Path.Combine(BundledFiles.TemplateDirectory,
             "hyungga", "hobak-core.png")), ImreadModes.Color);
         ReadChroma(bgr, hobakCore);
+
+        using var jinBgr = Cv2.ImDecode(File.ReadAllBytes(Path.Combine(BundledFiles.TemplateDirectory,
+            "hyungga", "jinhobak-core.png")), ImreadModes.Color);
+        ReadChroma(jinBgr, jinhobakCore);
     }
 
     private static void ReadChroma(Mat bgr, Mat output)
@@ -152,8 +158,8 @@ sealed class HyunggaVision : IDisposable
             return drops;
 
         FloorSpec spec = HyunggaMaps.GetFloor(floor > 0 ? floor : 1);
-        Point exactFoot = ComputeExactPlayerFoot(spec.Floor, coordX, coordY);
-        Point playerFoot = TryLocatePlayerFoot(frame1080p, exactFoot);
+        Point playerFoot = ResolvePlayerProjectionOrigin(frame1080p, spec.Floor, coordX, coordY);
+        Point spriteFoot = TryLocatePlayerFoot(frame1080p, playerFoot);
 
         using (var pf = new Mat(frame1080p, PlayfieldRect))
             pf.CopyTo(pfCopy);
@@ -169,7 +175,9 @@ sealed class HyunggaVision : IDisposable
         Cv2.InRange(pfHsv, new Scalar(98, 32, 70), new Scalar(168, 255, 255), haloMask);
         Cv2.InRange(pfHsv, new Scalar(122, 36, 100), new Scalar(166, 255, 255), purpleMask);
         Cv2.InRange(pfHsv, new Scalar(122, 42, 135), new Scalar(166, 255, 255), purpleBrightMask);
+        Cv2.InRange(pfHsv, new Scalar(120, 30, 62), new Scalar(168, 255, 255), purpleDimMask);
         Cv2.MorphologyEx(purpleMask, purpleMask, MorphTypes.Close, closeKernel5);
+        Cv2.MorphologyEx(purpleDimMask, purpleDimMask, MorphTypes.Close, closeKernel5);
         Cv2.InRange(pfHsv, new Scalar(8, 145, 150), new Scalar(26, 255, 255), carrotMask);
 
         int gn = Cv2.ConnectedComponentsWithStats(greenCombinedMask, labels, stats, centroids);
@@ -184,7 +192,15 @@ sealed class HyunggaVision : IDisposable
 
             int left = stats.At<int>(i, (int)ConnectedComponentsTypes.Left);
             int top = stats.At<int>(i, (int)ConnectedComponentsTypes.Top);
-            if (IsCarrotCursor(left, top, w, h) && !MatchesHobakCore(left + w / 2, top + h / 2))
+            int cxGlobal = (int)Math.Round(centroids.At<double>(i, 0)) + PlayfieldRect.X;
+            int cyGlobal = (int)Math.Round(centroids.At<double>(i, 1)) + PlayfieldRect.Y;
+            bool coreOk = MatchesHobakCore(cxGlobal - PlayfieldRect.X, cyGlobal - PlayfieldRect.Y);
+            if (IsCarrotCursor(left, top, w, h) && !coreOk)
+                continue;
+            // Ignore the character's own glowing green hand lantern inside the player sprite box unless it truly matches a spherical Hobak core.
+            if (area < 95 && !coreOk
+                && Math.Abs(cxGlobal - spriteFoot.X) <= 34
+                && cyGlobal >= spriteFoot.Y - 62 && cyGlobal <= spriteFoot.Y + 6)
                 continue;
 
             int hx0 = Math.Max(0, left - 8);
@@ -195,14 +211,13 @@ sealed class HyunggaVision : IDisposable
                 continue;
             using var haloRegion = new Mat(haloMask, new Rect(hx0, hy0, hx1 - hx0, hy1 - hy0));
             int haloPx = Cv2.CountNonZero(haloRegion);
-            if (haloPx < 40)
+            bool hasCoreMatch = haloPx >= 24 && area >= 55 && coreOk;
+            if (haloPx < 40 && !hasCoreMatch)
                 continue;
-            if (area < 65 && haloPx < 85)
+            if (area < 65 && haloPx < 85 && !hasCoreMatch)
                 continue;
 
-            int px = (int)Math.Round(centroids.At<double>(i, 0)) + PlayfieldRect.X;
-            int py = (int)Math.Round(centroids.At<double>(i, 1)) + PlayfieldRect.Y;
-            AddLootCandidateUnique(drops, LootKind.Hobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
+            AddLootCandidateUnique(drops, LootKind.Hobak, cxGlobal, cyGlobal, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
         }
 
         int pn = Cv2.ConnectedComponentsWithStats(purpleMask, labels, stats, centroids);
@@ -223,18 +238,53 @@ sealed class HyunggaVision : IDisposable
             using var brightInside = new Mat(purpleBrightMask, new Rect(left, top, w, h));
             int brightPx = Cv2.CountNonZero(brightInside);
 
-            int px = (int)Math.Round(centroids.At<double>(i, 0)) + PlayfieldRect.X;
-            int py = (int)Math.Round(centroids.At<double>(i, 1)) + PlayfieldRect.Y;
+            int cxPf = (int)Math.Round(centroids.At<double>(i, 0));
+            int cyPf = (int)Math.Round(centroids.At<double>(i, 1));
+            int px = cxPf + PlayfieldRect.X;
+            int py = cyPf + PlayfieldRect.Y;
             if (greenIn >= 22)
             {
                 // Semi-transparent wall overlays split a Hobak's green center while keeping its violet ring intact.
-                if (area >= 220 && brightPx >= 45)
+                if (area >= 180 && (brightPx >= 45 || MatchesHobakCore(cxPf, cyPf)))
                     AddLootCandidateUnique(drops, LootKind.Hobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
             }
             else if (area >= 280 && w >= 22 && h >= 22 && ratio <= 1.60 && fill >= 0.30 && brightPx >= 80)
             {
                 AddLootCandidateUnique(drops, LootKind.Jinhobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
             }
+            else if (area >= 150 && w >= 17 && h >= 17 && ratio <= 1.75 && fill >= 0.28 && brightPx >= 24 && MatchesJinhobakCore(cxPf, cyPf, 0.62))
+            {
+                // Dimmed behind-wall or partially occluded Jinhobak confirmed by its violet/magenta core.
+                AddLootCandidateUnique(drops, LootKind.Jinhobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
+            }
+        }
+
+        // Second pass on dimmer violet regions for wall-occluded Jinhobak (V=62..135) verified strictly by chroma template.
+        int pnd = Cv2.ConnectedComponentsWithStats(purpleDimMask, labels, stats, centroids);
+        for (int i = 1; i < pnd; i++)
+        {
+            int area = stats.At<int>(i, (int)ConnectedComponentsTypes.Area);
+            int w = stats.At<int>(i, (int)ConnectedComponentsTypes.Width);
+            int h = stats.At<int>(i, (int)ConnectedComponentsTypes.Height);
+            double ratio = w / (double)Math.Max(1, h);
+            double fill = area / (double)Math.Max(1, w * h);
+            if (area is < 165 or > 1350 || w is < 18 or > 44 || h is < 18 or > 44 || ratio < 0.62 || ratio > 1.65 || fill < 0.30)
+                continue;
+
+            int left = stats.At<int>(i, (int)ConnectedComponentsTypes.Left);
+            int top = stats.At<int>(i, (int)ConnectedComponentsTypes.Top);
+            using var greenInside = new Mat(greenCombinedMask, new Rect(left, top, w, h));
+            if (Cv2.CountNonZero(greenInside) >= 18)
+                continue;
+
+            int cxPf = (int)Math.Round(centroids.At<double>(i, 0));
+            int cyPf = (int)Math.Round(centroids.At<double>(i, 1));
+            if (!MatchesJinhobakCore(cxPf, cyPf, 0.65))
+                continue;
+
+            int px = cxPf + PlayfieldRect.X;
+            int py = cyPf + PlayfieldRect.Y;
+            AddLootCandidateUnique(drops, LootKind.Jinhobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
         }
 
         drops.Sort((a, b) => a.DistanceTiles.CompareTo(b.DistanceTiles));
@@ -247,8 +297,8 @@ sealed class HyunggaVision : IDisposable
             return null;
 
         FloorSpec spec = HyunggaMaps.GetFloor(floor > 0 ? floor : 1);
-        Point exactFoot = ComputeExactPlayerFoot(spec.Floor, coordX, coordY);
-        Point playerFoot = TryLocatePlayerFoot(frame1080p, exactFoot);
+        Point playerFoot = ResolvePlayerProjectionOrigin(frame1080p, spec.Floor, coordX, coordY);
+        Point spriteFoot = TryLocatePlayerFoot(frame1080p, playerFoot);
 
         using (var pf = new Mat(frame1080p, PlayfieldRect))
             pf.CopyTo(pfCopy);
@@ -293,22 +343,53 @@ sealed class HyunggaVision : IDisposable
         return best;
     }
 
+    public Point ResolvePlayerProjectionOrigin(Mat frame1080p, int floor, int coordX, int coordY)
+    {
+        FloorSpec spec = HyunggaMaps.GetFloor(floor > 0 ? floor : 1);
+        Point exact = ComputeExactPlayerFoot(spec.Floor, coordX, coordY);
+        bool clampedX = spec.MaxX <= 24 || coordX <= 12 || coordX >= spec.MaxX - 12;
+        bool clampedY = spec.MaxY <= 14 || coordY <= 7 || coordY >= spec.MaxY - 7;
+        if (clampedX && clampedY)
+            return exact;
+
+        Point located = TryLocatePlayerFoot(frame1080p, exact);
+        // Keep clamped axes locked to ground camera anchors against mid-stride sprite lag or broken overlays,
+        // while still honoring unambiguous full-tile sprite shifts (e.g., offline composite fixtures).
+        int dx = located.X - exact.X;
+        int dy = located.Y - exact.Y;
+        int px = (!clampedX && Math.Abs(dx) <= 42) || (clampedX && Math.Abs(dx) is >= 48 and <= 64 && Math.Abs(dy) <= 8)
+            ? located.X
+            : exact.X;
+        int py = !clampedY && Math.Abs(dy) <= 28 ? located.Y : exact.Y;
+        return new Point(px, py);
+    }
+
     // Orange fire effects can touch the green drop and satisfy the cursor colour test.
     // Check the core only around that candidate; the halo and size checks still apply.
     private bool MatchesHobakCore(int x, int y)
+    {
+        return MatchesLootCore(x, y, hobakCore, 0.76);
+    }
+
+    private bool MatchesJinhobakCore(int x, int y, double minConfidence)
+    {
+        return MatchesLootCore(x, y, jinhobakCore, minConfidence);
+    }
+
+    private bool MatchesLootCore(int x, int y, Mat templateCore, double minConfidence)
     {
         int left = Math.Max(0, x - 22);
         int top = Math.Max(0, y - 22);
         int right = Math.Min(pfCopy.Width, x + 23);
         int bottom = Math.Min(pfCopy.Height, y + 23);
-        if (right - left < hobakCore.Width || bottom - top < hobakCore.Height)
+        if (right - left < templateCore.Width || bottom - top < templateCore.Height)
             return false;
         using var region = new Mat(pfCopy, new Rect(left, top, right - left, bottom - top));
         using var chroma = new Mat();
         ReadChroma(region, chroma);
-        Cv2.MatchTemplate(chroma, hobakCore, coreScore, TemplateMatchModes.CCoeffNormed);
+        Cv2.MatchTemplate(chroma, templateCore, coreScore, TemplateMatchModes.CCoeffNormed);
         Cv2.MinMaxLoc(coreScore, out _, out double confidence);
-        return confidence >= 0.76;
+        return confidence >= minConfidence;
     }
 
     private bool IsCarrotCursor(int left, int top, int w, int h)
@@ -622,8 +703,10 @@ sealed class HyunggaVision : IDisposable
         haloMask.Dispose();
         purpleMask.Dispose();
         purpleBrightMask.Dispose();
+        purpleDimMask.Dispose();
         carrotMask.Dispose();
         hobakCore.Dispose();
+        jinhobakCore.Dispose();
         coreScore.Dispose();
         pinkBalloonMask.Dispose();
         minimapRedMask.Dispose();

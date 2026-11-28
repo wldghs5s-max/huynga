@@ -4,7 +4,7 @@ using OpenCvSharp;
 // The minimap can be closed throughout an entire live run.
 sealed class VisibleMonsterDetector : IDisposable
 {
-    private sealed record Sprite(Mat Gray, Scalar Color, int FootOffset, double MinScore);
+    private sealed record Sprite(Mat Gray, Scalar Color, int FootOffset, double MinScore, double MaxColorDiff);
     private readonly List<Sprite> sprites = [];
     private readonly Mat small = new();
     private readonly Mat gray = new();
@@ -13,9 +13,19 @@ sealed class VisibleMonsterDetector : IDisposable
 
     public VisibleMonsterDetector()
     {
-        foreach (var (name, offset) in new[] { ("ghost-front", 75), ("ghost-side", 74),
-            ("ghost-back", 65), ("eye-front", 54), ("eye-back", 45), ("flame-front", 29),
-            ("flame-back", 39), ("flame-side", 42) })
+        foreach (var (name, offset, minScore, maxColorDiff) in new[]
+        {
+            ("ghost-front", 75, 0.82, 72.0),
+            ("ghost-side", 74, 0.82, 72.0),
+            ("ghost-back", 65, 0.82, 72.0),
+            ("eye-front", 54, 0.82, 72.0),
+            ("eye-side", 43, 0.82, 72.0),
+            // The brown back pose has less detail than the eye or face; keep strict thresholds to avoid wood lintels.
+            ("eye-back", 45, 0.95, 38.0),
+            ("flame-front", 29, 0.82, 72.0),
+            ("flame-back", 39, 0.82, 72.0),
+            ("flame-side", 42, 0.82, 72.0)
+        })
         {
             string file = Path.Combine(BundledFiles.TemplateDirectory, "monsters", name + ".png");
             using var raw = Cv2.ImDecode(File.ReadAllBytes(file), ImreadModes.Color);
@@ -23,8 +33,15 @@ sealed class VisibleMonsterDetector : IDisposable
             Cv2.Resize(raw, half, new Size(), 0.5, 0.5, InterpolationFlags.Area);
             var tmpl = new Mat();
             Cv2.CvtColor(half, tmpl, ColorConversionCodes.BGR2GRAY);
-            // The brown back pose has less detail than the eye or face. A lower score also matches door lintels.
-            sprites.Add(new(tmpl, Cv2.Mean(half), offset, name == "eye-back" ? 0.96 : 0.82));
+            Scalar meanColor = Cv2.Mean(half);
+            sprites.Add(new(tmpl, meanColor, offset, minScore, maxColorDiff));
+
+            if (name.EndsWith("-side", StringComparison.Ordinal))
+            {
+                var flipped = new Mat();
+                Cv2.Flip(tmpl, flipped, FlipMode.Y);
+                sprites.Add(new(flipped, meanColor, offset, minScore, maxColorDiff));
+            }
         }
     }
 
@@ -48,9 +65,9 @@ sealed class VisibleMonsterDetector : IDisposable
                 int y = View.Y + point.Y * 2 + sprite.Gray.Height + sprite.FootOffset;
                 var tile = new TilePos(here.X + (int)Math.Round((x - foot.X) / 54.0),
                     here.Y + (int)Math.Round((y - foot.Y) / 54.0));
-                if (Math.Abs(color.Val0 - sprite.Color.Val0) <= 38
-                    && Math.Abs(color.Val1 - sprite.Color.Val1) <= 38
-                    && Math.Abs(color.Val2 - sprite.Color.Val2) <= 38
+                if (Math.Abs(color.Val0 - sprite.Color.Val0) <= sprite.MaxColorDiff
+                    && Math.Abs(color.Val1 - sprite.Color.Val1) <= sprite.MaxColorDiff
+                    && Math.Abs(color.Val2 - sprite.Color.Val2) <= sprite.MaxColorDiff
                     && tile.X >= 0 && tile.Y >= 0 && tile.X <= spec.MaxX && tile.Y <= spec.MaxY)
                     tiles.Add(tile);
                 Cv2.Rectangle(scores, new Point(point.X - 8, point.Y - 8),

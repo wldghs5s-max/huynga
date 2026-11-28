@@ -111,9 +111,20 @@ for (int i = 0; i < args.Length; i++)
         hunt = false;
         continue;
     }
+    if (arg == "--audit")
+    {
+        return RunAuditMode(args, i);
+    }
 
     Console.Error.WriteLine(Usage);
     return 2;
+}
+
+static int RunAuditMode(string[] args, int idx)
+{
+    BundledFiles.Prepare();
+    string phase = idx + 1 < args.Length ? args[idx + 1] : "all";
+    return OfflineAudit.Run(phase);
 }
 
 try
