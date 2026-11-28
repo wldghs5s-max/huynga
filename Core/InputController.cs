@@ -1,0 +1,251 @@
+using System.Runtime.InteropServices;
+
+enum GameKey
+{
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Escape,
+    Backspace,
+    Space,
+    Tab,
+    Comma,
+    RightControl,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9
+}
+
+readonly record struct ClickTarget(int X, int Y, bool DoubleClick = false);
+
+sealed class InputController : IDisposable
+{
+    private const uint InputMouse = 0;
+    private const uint InputKeyboard = 1;
+    private const uint KeyEventFExtendedKey = 0x0001;
+    private const uint KeyEventFKeyUp = 0x0002;
+    private const uint MouseEventFLeftDown = 0x0002;
+    private const uint MouseEventFLeftUp = 0x0004;
+
+    private readonly nint targetWindow;
+    private readonly bool dryRun;
+    private long lastHoldRefreshMs;
+
+    public InputController(nint targetWindow = 0, bool dryRun = false)
+    {
+        this.targetWindow = targetWindow;
+        this.dryRun = dryRun;
+    }
+
+    public GameKey? ActiveHold { get; private set; }
+
+    public void ApplyMove(GameKey? hold, GameKey? tap = null, ClickTarget? click = null)
+    {
+        if (!OperatingSystem.IsWindows() || dryRun)
+        {
+            ActiveHold = hold;
+            return;
+        }
+
+        if (targetWindow != 0 && GetForegroundWindow() != targetWindow)
+        {
+            ReleaseAll();
+            return;
+        }
+
+        if (click is ClickTarget target)
+        {
+            ReleaseAll();
+            PerformClick(target);
+            if (tap is not null)
+                Thread.Sleep(110);
+        }
+
+        long nowMs = Environment.TickCount64;
+        if (ActiveHold != hold)
+        {
+            GameKey? previous = ActiveHold;
+            if (previous is GameKey prevKey)
+                SendKey(prevKey, keyUp: true);
+            ActiveHold = hold;
+            if (hold is GameKey next)
+            {
+                if (previous is not null)
+                    Thread.Sleep(15);
+                SendKey(next, keyUp: false);
+                lastHoldRefreshMs = nowMs;
+            }
+        }
+        else if (hold is GameKey kept && nowMs - lastHoldRefreshMs >= 80)
+        {
+            SendKey(kept, keyUp: false);
+            lastHoldRefreshMs = nowMs;
+        }
+
+        if (tap is GameKey tapKey)
+            Tap(tapKey);
+    }
+
+    public void ReleaseAll()
+    {
+        if (ActiveHold is not GameKey held)
+            return;
+
+        if (OperatingSystem.IsWindows() && !dryRun)
+            SendKey(held, keyUp: true);
+        ActiveHold = null;
+    }
+
+    public void Tap(GameKey key)
+    {
+        if (!OperatingSystem.IsWindows() || dryRun)
+            return;
+        SendKey(key, keyUp: false);
+        Thread.Sleep(30);
+        SendKey(key, keyUp: true);
+    }
+
+    public void Dispose() => ReleaseAll();
+
+    private void PerformClick(ClickTarget click)
+    {
+        if (!WindowLocator.TryGetClientScreenRect(targetWindow, out int left, out int top, out int width, out int height))
+            return;
+
+        int screenX = left + (int)Math.Round(click.X * (width / 1920.0));
+        int screenY = top + (int)Math.Round(click.Y * (height / 1080.0));
+        SetCursorPos(screenX, screenY);
+        Thread.Sleep(20);
+        SendMouseClick();
+        if (click.DoubleClick)
+        {
+            Thread.Sleep(70);
+            SendMouseClick();
+        }
+    }
+
+    private static void SendKey(GameKey key, bool keyUp)
+    {
+        ushort vk = VirtualKey(key);
+        ushort scan = (ushort)MapVirtualKey(vk, 0);
+        uint flags = (IsExtended(key) ? KeyEventFExtendedKey : 0u) | (keyUp ? KeyEventFKeyUp : 0u);
+        var input = new NativeInput
+        {
+            Type = InputKeyboard,
+            Data = new InputUnion
+            {
+                Keyboard = new KeyboardInput
+                {
+                    VirtualKey = vk,
+                    ScanCode = scan,
+                    Flags = flags
+                }
+            }
+        };
+        _ = SendInput(1, [input], Marshal.SizeOf<NativeInput>());
+    }
+
+    private static void SendMouseClick()
+    {
+        var inputs = new[]
+        {
+            new NativeInput { Type = InputMouse, Data = new InputUnion { Mouse = new MouseInput { Flags = MouseEventFLeftDown } } },
+            new NativeInput { Type = InputMouse, Data = new InputUnion { Mouse = new MouseInput { Flags = MouseEventFLeftUp } } }
+        };
+        _ = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+    }
+
+    private static ushort VirtualKey(GameKey key) => key switch
+    {
+        GameKey.Up => 0x26,
+        GameKey.Down => 0x28,
+        GameKey.Left => 0x25,
+        GameKey.Right => 0x27,
+        GameKey.Enter => 0x0D,
+        GameKey.Escape => 0x1B,
+        GameKey.Backspace => 0x08,
+        GameKey.Space => 0x20,
+        GameKey.Tab => 0x09,
+        GameKey.Comma => 0xBC,
+        GameKey.RightControl => 0xA3,
+        GameKey.Digit0 => 0x30,
+        GameKey.Digit1 => 0x31,
+        GameKey.Digit2 => 0x32,
+        GameKey.Digit3 => 0x33,
+        GameKey.Digit4 => 0x34,
+        GameKey.Digit5 => 0x35,
+        GameKey.Digit6 => 0x36,
+        GameKey.Digit7 => 0x37,
+        GameKey.Digit8 => 0x38,
+        GameKey.Digit9 => 0x39,
+        _ => throw new ArgumentOutOfRangeException(nameof(key), key, "지원하지 않는 키입니다.")
+    };
+
+    private static bool IsExtended(GameKey key) =>
+        key is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right or GameKey.RightControl;
+
+    [DllImport("user32.dll")]
+    private static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, NativeInput[] inputs, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeInput
+    {
+        public uint Type;
+        public InputUnion Data;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeyboardInput Keyboard;
+        [FieldOffset(0)] public HardwareInput Hardware;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int Dx;
+        public int Dy;
+        public uint MouseData;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public ushort VirtualKey;
+        public ushort ScanCode;
+        public uint Flags;
+        public uint Time;
+        public nuint ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HardwareInput
+    {
+        public uint Msg;
+        public ushort ParamL;
+        public ushort ParamH;
+    }
+}

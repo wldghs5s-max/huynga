@@ -1,0 +1,1365 @@
+{
+  "scanStats": {
+    "outdoorSnapshotsScanned": 231,
+    "sessionOutdoorFramesScanned": 76,
+    "staticRectWalkOverlaps": 0,
+    "downBlockedWalkConflicts": 0,
+    "bfsBreaks": 0
+  },
+  "floors": {
+    "1": {
+      "floor": 1,
+      "type": "outdoor",
+      "maxX": 31,
+      "maxY": 31,
+      "staticBlockedRects": [
+        [
+          1,
+          0,
+          6,
+          4
+        ],
+        [
+          18,
+          6,
+          8,
+          4
+        ],
+        [
+          10,
+          11,
+          4,
+          3
+        ],
+        [
+          26,
+          17,
+          4,
+          4
+        ],
+        [
+          5,
+          18,
+          14,
+          6
+        ],
+        [
+          5,
+          24,
+          5,
+          4
+        ],
+        [
+          14,
+          24,
+          7,
+          4
+        ]
+      ],
+      "downBlockedTiles": [
+        {
+          "x": 2,
+          "y": 15,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 1
+        },
+        {
+          "x": 3,
+          "y": 11,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.732,
+          "hits": 51
+        },
+        {
+          "x": 4,
+          "y": 11,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.736,
+          "hits": 2
+        },
+        {
+          "x": 4,
+          "y": 12,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.742,
+          "hits": 57
+        },
+        {
+          "x": 5,
+          "y": 9,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.817,
+          "hits": 1
+        },
+        {
+          "x": 5,
+          "y": 11,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.783,
+          "hits": 1
+        },
+        {
+          "x": 6,
+          "y": 10,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.835,
+          "hits": 5
+        },
+        {
+          "x": 6,
+          "y": 11,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.835,
+          "hits": 66
+        },
+        {
+          "x": 10,
+          "y": 8,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 1
+        },
+        {
+          "x": 15,
+          "y": 8,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 3
+        },
+        {
+          "x": 16,
+          "y": 10,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 3
+        },
+        {
+          "x": 17,
+          "y": 8,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 2
+        },
+        {
+          "x": 19,
+          "y": 18,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.779,
+          "hits": 6
+        },
+        {
+          "x": 19,
+          "y": 19,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.78,
+          "hits": 77
+        },
+        {
+          "x": 24,
+          "y": 22,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 3
+        },
+        {
+          "x": 24,
+          "y": 30,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.789,
+          "hits": 21
+        },
+        {
+          "x": 25,
+          "y": 14,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.795,
+          "hits": 51
+        },
+        {
+          "x": 25,
+          "y": 22,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 3
+        },
+        {
+          "x": 25,
+          "y": 24,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.781,
+          "hits": 1
+        },
+        {
+          "x": 25,
+          "y": 29,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.766,
+          "hits": 22
+        },
+        {
+          "x": 25,
+          "y": 31,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.831,
+          "hits": 20
+        },
+        {
+          "x": 26,
+          "y": 13,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.751,
+          "hits": 44
+        },
+        {
+          "x": 26,
+          "y": 14,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.831,
+          "hits": 3
+        },
+        {
+          "x": 26,
+          "y": 15,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.831,
+          "hits": 33
+        },
+        {
+          "x": 26,
+          "y": 26,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 1
+        },
+        {
+          "x": 28,
+          "y": 9,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.763,
+          "hits": 2
+        },
+        {
+          "x": 28,
+          "y": 10,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.766,
+          "hits": 33
+        },
+        {
+          "x": 30,
+          "y": 20,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.764,
+          "hits": 3
+        },
+        {
+          "x": 30,
+          "y": 21,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.764,
+          "hits": 32
+        }
+      ]
+    },
+    "2": {
+      "floor": 2,
+      "type": "indoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          0,
+          14,
+          24,
+          3
+        ],
+        [
+          27,
+          14,
+          3,
+          3
+        ],
+        [
+          17,
+          17,
+          3,
+          5
+        ],
+        [
+          17,
+          24,
+          3,
+          6
+        ],
+        [
+          0,
+          6,
+          11,
+          2
+        ],
+        [
+          15,
+          6,
+          15,
+          2
+        ],
+        [
+          15,
+          9,
+          9,
+          2
+        ],
+        [
+          6,
+          8,
+          2,
+          6
+        ],
+        [
+          19,
+          8,
+          4,
+          4
+        ],
+        [
+          10,
+          0,
+          2,
+          6
+        ],
+        [
+          18,
+          0,
+          2,
+          3
+        ],
+        [
+          0,
+          28,
+          6,
+          2
+        ],
+        [
+          7,
+          28,
+          23,
+          2
+        ]
+      ],
+      "downBlockedTiles": []
+    },
+    "3": {
+      "floor": 3,
+      "type": "outdoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          7,
+          4,
+          5,
+          15
+        ],
+        [
+          12,
+          4,
+          4,
+          7
+        ],
+        [
+          16,
+          4,
+          1,
+          6
+        ],
+        [
+          17,
+          4,
+          3,
+          7
+        ],
+        [
+          20,
+          5,
+          3,
+          11
+        ],
+        [
+          23,
+          7,
+          1,
+          9
+        ],
+        [
+          0,
+          19,
+          3,
+          5
+        ]
+      ],
+      "downBlockedTiles": [
+        {
+          "x": 6,
+          "y": 23,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.771,
+          "hits": 19
+        },
+        {
+          "x": 13,
+          "y": 19,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.836,
+          "hits": 23
+        },
+        {
+          "x": 13,
+          "y": 21,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.816,
+          "hits": 1
+        },
+        {
+          "x": 13,
+          "y": 22,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.798,
+          "hits": 18
+        },
+        {
+          "x": 13,
+          "y": 24,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.779,
+          "hits": 1
+        },
+        {
+          "x": 14,
+          "y": 21,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.816,
+          "hits": 18
+        },
+        {
+          "x": 14,
+          "y": 23,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.724,
+          "hits": 2
+        },
+        {
+          "x": 17,
+          "y": 26,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.756,
+          "hits": 4
+        },
+        {
+          "x": 19,
+          "y": 19,
+          "source": "trace",
+          "kind": "down_stuck",
+          "score": 1.0,
+          "hits": 2
+        },
+        {
+          "x": 23,
+          "y": 23,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.708,
+          "hits": 19
+        },
+        {
+          "x": 23,
+          "y": 24,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.701,
+          "hits": 2
+        },
+        {
+          "x": 24,
+          "y": 24,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.769,
+          "hits": 1
+        },
+        {
+          "x": 25,
+          "y": 24,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.769,
+          "hits": 1
+        },
+        {
+          "x": 26,
+          "y": 21,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.812,
+          "hits": 1
+        },
+        {
+          "x": 26,
+          "y": 24,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.817,
+          "hits": 15
+        }
+      ]
+    },
+    "4": {
+      "floor": 4,
+      "type": "indoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          10,
+          0,
+          2,
+          14
+        ],
+        [
+          10,
+          16,
+          2,
+          14
+        ],
+        [
+          19,
+          0,
+          2,
+          13
+        ],
+        [
+          19,
+          17,
+          2,
+          5
+        ],
+        [
+          19,
+          25,
+          2,
+          5
+        ],
+        [
+          21,
+          18,
+          9,
+          3
+        ],
+        [
+          12,
+          18,
+          3,
+          2
+        ],
+        [
+          18,
+          18,
+          1,
+          2
+        ],
+        [
+          0,
+          28,
+          22,
+          2
+        ],
+        [
+          24,
+          28,
+          6,
+          2
+        ]
+      ],
+      "downBlockedTiles": []
+    },
+    "5": {
+      "floor": 5,
+      "type": "indoor",
+      "maxX": 19,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          6,
+          8,
+          2,
+          8
+        ],
+        [
+          6,
+          19,
+          2,
+          7
+        ],
+        [
+          12,
+          8,
+          2,
+          18
+        ],
+        [
+          0,
+          23,
+          8,
+          7
+        ],
+        [
+          11,
+          23,
+          9,
+          7
+        ],
+        [
+          8,
+          29,
+          3,
+          1
+        ]
+      ],
+      "downBlockedTiles": []
+    },
+    "6": {
+      "floor": 6,
+      "type": "indoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          0,
+          16,
+          11,
+          3
+        ],
+        [
+          14,
+          16,
+          16,
+          3
+        ],
+        [
+          16,
+          19,
+          2,
+          3
+        ],
+        [
+          16,
+          25,
+          2,
+          5
+        ],
+        [
+          7,
+          8,
+          2,
+          3
+        ],
+        [
+          7,
+          13,
+          2,
+          3
+        ],
+        [
+          20,
+          7,
+          2,
+          4
+        ],
+        [
+          20,
+          14,
+          2,
+          2
+        ],
+        [
+          0,
+          5,
+          6,
+          2
+        ],
+        [
+          11,
+          5,
+          4,
+          2
+        ],
+        [
+          19,
+          5,
+          4,
+          2
+        ],
+        [
+          26,
+          5,
+          4,
+          2
+        ],
+        [
+          0,
+          28,
+          22,
+          2
+        ],
+        [
+          23,
+          28,
+          7,
+          2
+        ]
+      ],
+      "downBlockedTiles": []
+    },
+    "7": {
+      "floor": 7,
+      "type": "outdoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          0,
+          6,
+          9,
+          11
+        ],
+        [
+          11,
+          12,
+          3,
+          4
+        ],
+        [
+          16,
+          15,
+          12,
+          11
+        ]
+      ],
+      "downBlockedTiles": [
+        {
+          "x": 5,
+          "y": 3,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.761,
+          "hits": 1
+        },
+        {
+          "x": 6,
+          "y": 4,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.941,
+          "hits": 1
+        },
+        {
+          "x": 7,
+          "y": 5,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.926,
+          "hits": 1
+        },
+        {
+          "x": 8,
+          "y": 28,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.8,
+          "hits": 1
+        },
+        {
+          "x": 10,
+          "y": 3,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.789,
+          "hits": 1
+        },
+        {
+          "x": 10,
+          "y": 4,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.788,
+          "hits": 1
+        },
+        {
+          "x": 11,
+          "y": 4,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.98,
+          "hits": 2
+        },
+        {
+          "x": 11,
+          "y": 5,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.98,
+          "hits": 1
+        },
+        {
+          "x": 11,
+          "y": 7,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.98,
+          "hits": 1
+        },
+        {
+          "x": 11,
+          "y": 17,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.8,
+          "hits": 1
+        },
+        {
+          "x": 12,
+          "y": 6,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.977,
+          "hits": 1
+        },
+        {
+          "x": 12,
+          "y": 7,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.917,
+          "hits": 1
+        },
+        {
+          "x": 12,
+          "y": 8,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.977,
+          "hits": 2
+        },
+        {
+          "x": 12,
+          "y": 17,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.725,
+          "hits": 2
+        },
+        {
+          "x": 13,
+          "y": 18,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.8,
+          "hits": 2
+        },
+        {
+          "x": 15,
+          "y": 3,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.789,
+          "hits": 2
+        },
+        {
+          "x": 16,
+          "y": 4,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.98,
+          "hits": 2
+        },
+        {
+          "x": 17,
+          "y": 3,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.988,
+          "hits": 1
+        },
+        {
+          "x": 17,
+          "y": 5,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.978,
+          "hits": 2
+        },
+        {
+          "x": 18,
+          "y": 6,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.789,
+          "hits": 1
+        },
+        {
+          "x": 18,
+          "y": 14,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.72,
+          "hits": 2
+        },
+        {
+          "x": 19,
+          "y": 14,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.709,
+          "hits": 2
+        },
+        {
+          "x": 20,
+          "y": 28,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.82,
+          "hits": 1
+        },
+        {
+          "x": 21,
+          "y": 29,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.847,
+          "hits": 1
+        },
+        {
+          "x": 22,
+          "y": 3,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.988,
+          "hits": 2
+        },
+        {
+          "x": 23,
+          "y": 14,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.72,
+          "hits": 2
+        },
+        {
+          "x": 23,
+          "y": 26,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.849,
+          "hits": 2
+        },
+        {
+          "x": 24,
+          "y": 14,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.709,
+          "hits": 2
+        },
+        {
+          "x": 26,
+          "y": 5,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.786,
+          "hits": 1
+        },
+        {
+          "x": 26,
+          "y": 7,
+          "source": "template",
+          "kind": "stump",
+          "score": 0.786,
+          "hits": 1
+        },
+        {
+          "x": 27,
+          "y": 13,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.808,
+          "hits": 1
+        },
+        {
+          "x": 28,
+          "y": 14,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.828,
+          "hits": 1
+        },
+        {
+          "x": 28,
+          "y": 26,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.847,
+          "hits": 2
+        }
+      ]
+    },
+    "8": {
+      "floor": 8,
+      "type": "indoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          0,
+          20,
+          14,
+          2
+        ],
+        [
+          17,
+          20,
+          13,
+          2
+        ],
+        [
+          0,
+          12,
+          4,
+          2
+        ],
+        [
+          7,
+          12,
+          11,
+          2
+        ],
+        [
+          21,
+          12,
+          9,
+          2
+        ],
+        [
+          11,
+          14,
+          3,
+          6
+        ],
+        [
+          9,
+          0,
+          2,
+          5
+        ],
+        [
+          9,
+          9,
+          2,
+          3
+        ],
+        [
+          16,
+          0,
+          2,
+          5
+        ],
+        [
+          16,
+          8,
+          2,
+          4
+        ],
+        [
+          0,
+          28,
+          1,
+          2
+        ],
+        [
+          2,
+          28,
+          28,
+          2
+        ]
+      ],
+      "downBlockedTiles": []
+    },
+    "9": {
+      "floor": 9,
+      "type": "indoor",
+      "maxX": 23,
+      "maxY": 24,
+      "staticBlockedRects": [
+        [
+          10,
+          0,
+          2,
+          6
+        ],
+        [
+          10,
+          8,
+          2,
+          12
+        ],
+        [
+          16,
+          0,
+          2,
+          6
+        ],
+        [
+          16,
+          8,
+          2,
+          12
+        ],
+        [
+          0,
+          19,
+          13,
+          2
+        ],
+        [
+          17,
+          19,
+          7,
+          2
+        ],
+        [
+          0,
+          23,
+          15,
+          2
+        ],
+        [
+          16,
+          23,
+          8,
+          2
+        ]
+      ],
+      "downBlockedTiles": []
+    },
+    "10": {
+      "floor": 10,
+      "type": "outdoor",
+      "maxX": 29,
+      "maxY": 29,
+      "staticBlockedRects": [
+        [
+          8,
+          0,
+          12,
+          7
+        ],
+        [
+          22,
+          17,
+          3,
+          3
+        ]
+      ],
+      "downBlockedTiles": [
+        {
+          "x": 6,
+          "y": 6,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.816,
+          "hits": 1
+        },
+        {
+          "x": 6,
+          "y": 7,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.778,
+          "hits": 1
+        },
+        {
+          "x": 6,
+          "y": 18,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.817,
+          "hits": 1
+        },
+        {
+          "x": 6,
+          "y": 20,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.776,
+          "hits": 1
+        },
+        {
+          "x": 10,
+          "y": 20,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.776,
+          "hits": 1
+        },
+        {
+          "x": 16,
+          "y": 13,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.818,
+          "hits": 1
+        },
+        {
+          "x": 16,
+          "y": 19,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.819,
+          "hits": 1
+        },
+        {
+          "x": 16,
+          "y": 26,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.821,
+          "hits": 1
+        },
+        {
+          "x": 17,
+          "y": 14,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.782,
+          "hits": 1
+        },
+        {
+          "x": 18,
+          "y": 12,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.878,
+          "hits": 1
+        },
+        {
+          "x": 18,
+          "y": 18,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.88,
+          "hits": 1
+        },
+        {
+          "x": 18,
+          "y": 25,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.88,
+          "hits": 1
+        },
+        {
+          "x": 19,
+          "y": 14,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.763,
+          "hits": 1
+        },
+        {
+          "x": 20,
+          "y": 26,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.821,
+          "hits": 1
+        },
+        {
+          "x": 22,
+          "y": 25,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.88,
+          "hits": 1
+        },
+        {
+          "x": 24,
+          "y": 16,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.766,
+          "hits": 1
+        },
+        {
+          "x": 26,
+          "y": 18,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.777,
+          "hits": 1
+        },
+        {
+          "x": 27,
+          "y": 17,
+          "source": "template",
+          "kind": "mound",
+          "score": 0.771,
+          "hits": 1
+        },
+        {
+          "x": 28,
+          "y": 16,
+          "source": "template",
+          "kind": "deadtree",
+          "score": 0.766,
+          "hits": 1
+        }
+      ]
+    }
+  }
+}
