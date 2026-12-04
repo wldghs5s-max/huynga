@@ -26,13 +26,22 @@ sealed record HuntTraceEntry(
     [property: JsonPropertyName("note")] string Note,
     [property: JsonPropertyName("snapshot")] string? Snapshot,
     [property: JsonPropertyName("screenMobs")] IReadOnlyList<TilePos>? ScreenMobs,
-    [property: JsonPropertyName("lootTargets")] IReadOnlyList<DetectedLoot> LootTargets);
+    [property: JsonPropertyName("speakingGhosts")] IReadOnlyCollection<TilePos>? SpeakingGhosts,
+    [property: JsonPropertyName("lootTargets")] IReadOnlyList<DetectedLoot> LootTargets,
+    [property: JsonPropertyName("pickupWithStep")] bool? PickupWithStep,
+    [property: JsonPropertyName("deathSkulls")] IReadOnlyList<TilePos>? DeathSkulls,
+    [property: JsonPropertyName("alertKind")] string? AlertKind = null,
+    [property: JsonPropertyName("alertFile")] string? AlertFile = null,
+    [property: JsonPropertyName("footX")] int? FootX = null,
+    [property: JsonPropertyName("footY")] int? FootY = null,
+    [property: JsonPropertyName("previousSpeakerTiles")] IReadOnlyCollection<TilePos>? PreviousSpeakerTiles = null);
 
 sealed class HuntTelemetryRecorder : IDisposable
 {
     private const double VideoFps = 4.0;
     private const long VideoIntervalMs = 250;
     private const long TraceIntervalMs = 250;
+    private const long FarmScoreWindowMs = 420_000;
     private const int MaxSnapshots = 160;
     private const int MaxKeepHuntDirs = 8;
 
@@ -79,6 +88,7 @@ sealed class HuntTelemetryRecorder : IDisposable
     private int totalEarlyExits;
     private int dashesTriggered;
     private string? lastAlertReason;
+    private string? farmScoreSnapshot;
     private string endReason = "정상 종료";
     private int disposed;
 
@@ -134,7 +144,9 @@ sealed class HuntTelemetryRecorder : IDisposable
         in HyunggaObservation obs,
         in HyunggaCommand cmd,
         HyunggaPilot pilot,
-        bool isFirstTick)
+        bool isFirstTick,
+        string? alertFilePath = null,
+        string? alertKind = null)
     {
         if (Volatile.Read(ref disposed) != 0)
             return;
@@ -177,11 +189,16 @@ sealed class HuntTelemetryRecorder : IDisposable
             lastAlertReason = cmd.AlertReason;
 
         string? snapTag = ChooseSnapshotTag(obs, cmd, floor, isFirstTick, detoursDelta, blacklistsDelta, earlyDelta);
+        bool alertDue = snapTag == "alert";
+        bool scoreDue = elapsedMs >= FarmScoreWindowMs && farmScoreSnapshot is null
+            && snapTag is not ("start" or "alert");
+        if (scoreDue)
+            snapTag = "score_7min";
         string? snapRel = null;
         string? snapFull = null;
-        if (snapTag is not null && snapshotCount < MaxSnapshots)
+        if (snapTag is not null && (snapshotCount < MaxSnapshots || scoreDue || alertDue))
         {
-            long cooldownMs = snapTag is "start" or "alert" or "floor" ? 0 : (snapTag == "coord_miss" ? 3000 : 1200);
+            long cooldownMs = snapTag is "start" or "alert" or "floor" or "score_7min" ? 0 : (snapTag == "coord_miss" ? 3000 : 1200);
             if (cooldownMs == 0 || !lastSnapByTag.TryGetValue(snapTag, out long prevSnapMs) || elapsedMs - prevSnapMs >= cooldownMs)
             {
                 lastSnapByTag[snapTag] = elapsedMs;
@@ -196,12 +213,23 @@ sealed class HuntTelemetryRecorder : IDisposable
         if (writeVideo)
             lastVideoMs = elapsedMs;
 
+        bool queued = false;
         if ((writeVideo || snapFull is not null) && !frame1080p.Empty() && frame1080p.Width == 1920 && frame1080p.Height == 1080)
         {
             var job = new MediaJob(frame1080p.Clone(), writeVideo, snapFull);
-            if (!queue.TryAdd(job))
+            queued = queue.TryAdd(job);
+            if (!queued)
                 job.Frame1080p.Dispose();
         }
+        if (scoreDue && queued)
+            farmScoreSnapshot = snapRel;
+        else if (!queued && snapRel is not null)
+        {
+            snapshotCount--;
+            snapRel = null;
+        }
+        if (cmd.PauseAndAlert && snapRel is null && !string.IsNullOrWhiteSpace(alertFilePath))
+            snapRel = alertFilePath;
 
         bool notableEvent = isFirstTick
             || floor != lastFloor
@@ -238,7 +266,12 @@ sealed class HuntTelemetryRecorder : IDisposable
                 cmd.Click is ClickTarget c ? $"{c.X},{c.Y}" : null,
                 cmd.AlertReason,
                 cmd.StatusNote,
-                snapRel, obs.VisibleMonsters, obs.LootDrops);
+                snapRel, obs.VisibleMonsters, obs.IgnoredMonsterTiles is { Count: > 0 } speakers ? speakers : null,
+                obs.LootDrops, cmd.PickupWithStep ? true : null, obs.DeathSkulls is { Count: > 0 } skulls ? skulls : null,
+                cmd.PauseAndAlert ? (alertKind ?? (obs.OverlayKind != OverlayAlertKind.None ? obs.OverlayKind.ToString() : null)) : null,
+                cmd.PauseAndAlert && !string.IsNullOrWhiteSpace(alertFilePath) ? alertFilePath : null,
+                obs.ObservedFoot?.X, obs.ObservedFoot?.Y,
+                obs.PreviousSpeakerTiles is { Count: > 0 } previous ? previous : null);
             traceWriter.WriteLine(JsonSerializer.Serialize(entry, JsonOpts));
         }
 
@@ -330,6 +363,11 @@ sealed class HuntTelemetryRecorder : IDisposable
         sb.AppendLine($"영상 프레임: {writtenVideoFrames}장 (4fps MJPG 960x540) | 스냅샷: {snapshotCount}장");
         sb.AppendLine($"요약 통계: 바퀴={completedLoops} | 빈방입장={emptyDungeonsEntered} | 줍기시도={pickupsAttempted} (블랙리스트={totalBlacklists}) | 공력(1+7)={sustainsTriggered} | 풍신보={dashesTriggered} | 조기이동={totalEarlyExits} | 우회={totalDetours} | 좌표미인식={coordMissCount}");
         sb.AppendLine();
+        if (farmScoreSnapshot is not null && File.Exists(Path.Combine(SessionDir, farmScoreSnapshot)))
+        {
+            sb.AppendLine($"7분 목표: 100점 (호박×1 + 진호박×1.25) | 인벤토리 비교: 시작 캡처 → {farmScoreSnapshot}");
+            sb.AppendLine();
+        }
         sb.AppendLine("층별 상세:");
         foreach (var kv in floorStats.OrderBy(k => k.Key))
         {

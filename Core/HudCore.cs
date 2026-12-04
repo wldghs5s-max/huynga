@@ -113,7 +113,8 @@ sealed class HudCore : IDisposable
         int titleXStart = 680;
         int titleWidth = 440;
         byte[] titleBuffer = new byte[titleWidth * 3];
-        for (int y = 140; y <= 360; y += 2)
+        // The fixed play-time banner ends above the centered dialog title area.
+        for (int y = 174; y <= 360; y += 2)
         {
             nint rowPtr = frame1080p.Data + (y * stride) + (titleXStart * 3);
             System.Runtime.InteropServices.Marshal.Copy(rowPtr, titleBuffer, 0, titleBuffer.Length);

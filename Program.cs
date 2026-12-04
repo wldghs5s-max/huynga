@@ -5,7 +5,7 @@ using OpenCvSharp;
 Console.OutputEncoding = Encoding.UTF8;
 
 const string Usage =
-    "사용법: HyunggaHunt.exe [--hunt | --record | --stress-test [세션경로] | --verify-core | --probe-img 경로]\n" +
+    "사용법: HyunggaHunt.exe [--hunt | --record | --stress-test [세션경로] | --verify-core | --test-alert | --probe-img 경로]\n" +
     "옵션:\n" +
     "  --hunt                  실시간 흉가 솔로 사냥 시작 (Windows 기본값, F11: 시작/일시정지, END: 종료)\n" +
     "  --dry-run               --hunt 와 함께 사용 시 실제 키/마우스를 누르지 않고 판단 로그만 출력\n" +
@@ -15,6 +15,8 @@ const string Usage =
     "  --record                화면+키/클릭 동시 녹화기 실행\n" +
     "  --stress-test [경로]    녹화 영상 리플레이 + 모달 겹사방지 + 호박/팝업 + 20시드 시뮬 검증\n" +
     "  --verify-core           코어 모듈 자체 검증\n" +
+    "  --test-alert            게임 입력 없이 팝업 경고음 API 및 로그만 단독 점검\n" +
+    "  --audit route [세션경로] 수동 녹화의 1~10굴 이동 및 포탈 접근 확인\n" +
     "  --probe-img <경로>      이미지 1장 HUD/맵/모달/호박/팝업 진단\n" +
     "  --ref-img <경로>        --stress-test 용 참조 스크린샷 지정\n" +
     "  --window <제목> | --screen";
@@ -25,8 +27,10 @@ bool record = false;
 bool dryRun = false;
 bool enableTelemetry = true;
 bool verifyCore = false;
+bool testAlert = false;
 bool stressTest = false;
 bool screenOnly = false;
+int auditIndex = -1;
 double mpThreshold = 0.30;
 GameKey pickupKey = GameKey.Comma;
 string? windowTitle = null;
@@ -82,6 +86,12 @@ for (int i = 0; i < args.Length; i++)
         hunt = false;
         continue;
     }
+    if (arg == "--test-alert")
+    {
+        testAlert = true;
+        hunt = false;
+        continue;
+    }
     if (arg == "--stress-test")
     {
         stressTest = true;
@@ -113,7 +123,8 @@ for (int i = 0; i < args.Length; i++)
     }
     if (arg == "--audit")
     {
-        return RunAuditMode(args, i);
+        auditIndex = i;
+        break;
     }
 
     Console.Error.WriteLine(Usage);
@@ -122,17 +133,60 @@ for (int i = 0; i < args.Length; i++)
 
 static int RunAuditMode(string[] args, int idx)
 {
-    BundledFiles.Prepare();
     string phase = idx + 1 < args.Length ? args[idx + 1] : "all";
+    if (phase == "farm")
+        return HyunggaStressTest.RunFarmAudit() + (idx + 2 < args.Length ? FarmTravelAudit.ReplaySnapshots(args[idx + 2]) : 0);
+    if (phase == "route")
+        return OfflineAudit.RunDemonstrationRoute(idx + 2 < args.Length ? args[idx + 2] : null);
     return OfflineAudit.Run(phase);
 }
 
+StreamWriter? launchReport = null;
 try
 {
+    if (RunFiles.Portable)
+    {
+        string mode = auditIndex >= 0 ? "--audit " + (auditIndex + 1 < args.Length ? args[auditIndex + 1] : "all")
+            : verifyCore ? "--verify-core"
+            : testAlert ? "--test-alert"
+            : stressTest ? "--stress-test"
+            : probeImagePath is not null ? "--probe-img"
+            : record ? "--record"
+            : dryRun ? "--hunt --dry-run"
+            : "--hunt";
+        launchReport = RunFiles.OpenLaunchReport(mode);
+    }
     BundledFiles.Prepare();
+    int result = RunSelectedMode();
+    launchReport?.WriteLine($"Finished: {DateTimeOffset.Now:O}");
+    launchReport?.WriteLine($"ExitCode: {result}");
+    return result;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine(error);
+    launchReport?.WriteLine($"Failed: {DateTimeOffset.Now:O}");
+    launchReport?.WriteLine(error.ToString());
+    if (noArgs && !Console.IsInputRedirected)
+    {
+        Console.WriteLine("종료하려면 Enter 키를 누르세요...");
+        Console.ReadLine();
+    }
+    return 1;
+}
+finally
+{
+    launchReport?.Dispose();
+}
 
+int RunSelectedMode()
+{
+    if (auditIndex >= 0)
+        return RunAuditMode(args, auditIndex);
     if (verifyCore)
         return RunCoreVerification();
+    if (testAlert)
+        return RunTestAlert();
 
     if (stressTest)
         return HyunggaStressTest.Run(stressSessionPath, refPhotoPath);
@@ -165,15 +219,16 @@ try
     Console.WriteLine(Usage);
     return 0;
 }
-catch (Exception error)
+
+static int RunTestAlert()
 {
-    Console.Error.WriteLine(error);
-    if (noArgs && !Console.IsInputRedirected)
-    {
-        Console.WriteLine("종료하려면 Enter 키를 누르세요...");
-        Console.ReadLine();
-    }
-    return 1;
+    using var log = new LiveLogger(RunFiles.LogPath);
+    log.Write(AlertSound.EnableLoudOutput());
+    log.Write("[경고음 재생 요청] --test-alert 수동 경고음 점검 (게임 입력 없음)");
+    AlertPlayResult res = AlertSound.PlayDetailed();
+    log.Write($"[Windows 재생 API 결과] {res.Summary}");
+    log.Write("[안내] Windows 재생 API 성공 여부와 실제 스피커/헤드셋에서 소리가 들렸는지는 별개이므로 물리 음량·출력 장치를 함께 확인하세요.");
+    return res.Success ? 0 : 1;
 }
 
 static int RunProbeImage(string path)
@@ -196,7 +251,8 @@ static int RunProbeImage(string path)
     hud.ReadVitalRatios(norm, out double hp, out double mp);
     bool modal = hud.HasCenterParchmentDialog(norm);
     MapLocation loc = hyunggaHud.ReadMapLocation(norm);
-    bool overlay = vision.HasUnknownLargeOverlay(norm, loc.Kind, modal);
+    OverlayAlertKind overlayKind = vision.ClassifyLargeOverlay(norm, loc.Kind, modal);
+    bool overlay = overlayKind != OverlayAlertKind.None;
     string modalSum = "";
     ClickTarget? emptyRow = modal && loc.Kind == MapKind.Town
         ? hyunggaHud.TryFindEmptyDungeonRow(norm, out modalSum)
@@ -214,16 +270,17 @@ static int RunProbeImage(string path)
     using var monsterDetector = new VisibleMonsterDetector();
     var here = new TilePos(x, y);
     var spec = HyunggaMaps.GetFloor(probeFloor);
-    var visible = !modal && hasCoord && loc.Kind == MapKind.DungeonFloor
-        ? monsterDetector.Detect(norm, vision.TryLocatePlayerFoot(norm,
-            HyunggaVision.ComputeExactPlayerFoot(probeFloor, x, y)), here, spec) : [];
+    bool canScan = !modal && hasCoord && loc.Kind == MapKind.DungeonFloor;
+    Point origin = canScan ? vision.ResolvePlayerProjectionOrigin(norm, probeFloor, x, y) : default;
+    var visible = canScan ? monsterDetector.Detect(norm, origin, here, spec) : [];
+    var deadSkulls = canScan ? monsterDetector.DetectDeathSkulls(norm, origin, here, spec) : [];
     int inSight = visible.Count(m => spec.HasClearSight(here, m));
 
     Console.WriteLine(
         $"{Path.GetFileName(full)} ({raw.Width}x{raw.Height}) -> Map={loc}, Coord={(hasCoord ? $"{x},{y}" : $"FAIL({hud.LastDiagnostic})")}, " +
         $"HP={hp:P1}, MP={mp:P1}, {modalInfo}, Drops={drops.Count}({string.Join(",", drops.Select(d => $"{d.Kind}@{d.Tile}"))}), " +
         $"PinkBalloon={(pinkBalloon is DetectedPinkBalloon pb ? $"{pb.Tile}(d={pb.DistanceTiles},a={pb.Area})" : "None")}, " +
-        $"ScreenMobs={visible.Count}, ClearSight={inSight}, Tiles={string.Join(" ", visible.Select(m => $"({m.X},{m.Y})"))}, UnknownOverlay={overlay}");
+        $"ScreenMobs={visible.Count}, ClearSight={inSight}, Tiles={string.Join(" ", visible.Select(m => $"({m.X},{m.Y})"))}, DeadSkulls={deadSkulls.Count}({string.Join(" ", deadSkulls.Select(s => $"({s.X},{s.Y})"))}), UnknownOverlay={overlay}, OverlayKind={overlayKind}");
     return 0;
 }
 
@@ -294,6 +351,11 @@ static int RunCoreVerification()
                 [
                     new InputActionEvent(1520, "mouse_left", "MouseLeft", 800, 500)
                 ]);
+                ep.RecordRemainingInputs(
+                [
+                    new InputActionEvent(1570, "key_down", "Up", null, null),
+                    new InputActionEvent(1620, "key_up", "Up", null, null)
+                ]);
             }
 
             if (!File.Exists(Path.Combine(tempSession, "video.avi"))
@@ -306,6 +368,9 @@ static int RunCoreVerification()
             if (timeline.Length != 2 || !timeline[0].Contains("\"frame\":0,\"ms\":0")
                 || !timeline[1].Contains("\"frame\":1,\"ms\":1500") || !lines[2].Contains("\"frame\":1"))
                 failures.Add("영상 프레임과 키로그 연결 실패");
+            if (lines.Length != 5 || !lines[^1].Contains("\"ms\":1620,\"type\":\"key_up\",\"key\":\"Up\"")
+                || !lines[^1].Contains("\"frame\":1"))
+                failures.Add("종료 직전 프레임 사이 키 입력 저장 실패");
             string[] snaps = Directory.GetFiles(Path.Combine(tempSession, "snapshots"), "*.png");
             if (snaps.Length < 2)
                 failures.Add($"SessionEpisodeWriter 스냅샷 생성 부족: {snaps.Length}");

@@ -58,6 +58,8 @@ sealed class SessionEpisodeWriter : IDisposable
     private int mouseEvents;
     private int keyDownEvents;
     private long lastEventMs;
+    private double lastHp;
+    private double lastMp;
 
     public string SessionDir { get; }
 
@@ -103,7 +105,7 @@ sealed class SessionEpisodeWriter : IDisposable
         videoWriter.Write(frame1080p);
         int frameIndex = writtenFrames++;
         frameWriter.WriteLine(JsonSerializer.Serialize(new { frame = frameIndex, ms = elapsedMs, x, y, modal = modalOpen }, JsonOpts));
-        lastEventMs = elapsedMs;
+        lastEventMs = Math.Max(lastEventMs, elapsedMs);
 
         double hpRounded = Math.Round(hpRatio, 3);
         double mpRounded = Math.Round(mpRatio, 3);
@@ -123,22 +125,13 @@ sealed class SessionEpisodeWriter : IDisposable
 
         foreach (InputActionEvent ev in inputs)
         {
-            if (ev.Type is "mouse_left" or "mouse_right")
-                mouseEvents++;
-            else if (ev.Type == "key_down" && ev.Key is not null)
-            {
-                keyDownEvents++;
-                keyCounts[ev.Key] = keyCounts.GetValueOrDefault(ev.Key) + 1;
-            }
-
             string? evSnap = null;
             if (ev.Type is "mouse_left" or "mouse_right")
                 evSnap = frameSnap ??= TrySaveSnapshot(frame1080p, elapsedMs, "click", 800);
             else if (ev.Type == "key_down" && ev.Key is "Digit1" or "Digit7" or "Comma" or "RightControl" or "Enter")
                 evSnap = frameSnap ??= TrySaveSnapshot(frame1080p, elapsedMs, $"key_{ev.Key}", 2000);
 
-            var entry = new ActionLogEntry(ev.Ms, ev.Type, ev.Key, ev.Mx, ev.My, x, y, hpRounded, mpRounded, modalOpen, evSnap, frameIndex);
-            actionWriter.WriteLine(JsonSerializer.Serialize(entry, JsonOpts));
+            WriteInput(ev, x, y, hpRounded, mpRounded, modalOpen, evSnap, frameIndex);
         }
 
         if (inputs.Count == 0 && (autoReason is not null || elapsedMs - lastHudSampleMs >= 1000))
@@ -151,6 +144,33 @@ sealed class SessionEpisodeWriter : IDisposable
         lastX = x;
         lastY = y;
         lastModal = modalOpen;
+        lastHp = hpRounded;
+        lastMp = mpRounded;
+    }
+
+    public void RecordRemainingInputs(IReadOnlyList<InputActionEvent> inputs)
+    {
+        foreach (InputActionEvent ev in inputs)
+        {
+            bool hasFrame = writtenFrames > 0;
+            WriteInput(ev, lastX, lastY, hasFrame ? lastHp : null, hasFrame ? lastMp : null,
+                lastModal, null, writtenFrames - 1);
+        }
+    }
+
+    private void WriteInput(InputActionEvent ev, int? x, int? y, double? hp, double? mp,
+        bool modalOpen, string? snapshot, int frameIndex)
+    {
+        if (ev.Type is "mouse_left" or "mouse_right")
+            mouseEvents++;
+        else if (ev.Type == "key_down" && ev.Key is not null)
+        {
+            keyDownEvents++;
+            keyCounts[ev.Key] = keyCounts.GetValueOrDefault(ev.Key) + 1;
+        }
+        lastEventMs = Math.Max(lastEventMs, ev.Ms);
+        var entry = new ActionLogEntry(ev.Ms, ev.Type, ev.Key, ev.Mx, ev.My, x, y, hp, mp, modalOpen, snapshot, frameIndex);
+        actionWriter.WriteLine(JsonSerializer.Serialize(entry, JsonOpts));
     }
 
     private string? TrySaveSnapshot(Mat frame1080p, long elapsedMs, string tag, long rateLimitMs)
@@ -235,6 +255,7 @@ sealed class InputObserver : IDisposable
 
     private void ObserveLoop()
     {
+        bool wasFocused = targetWindow == 0 || WindowLocator.GetForegroundWindow() == targetWindow;
         while (!stopCts.IsCancellationRequested)
         {
             bool focused = targetWindow == 0 || WindowLocator.GetForegroundWindow() == targetWindow;
@@ -242,7 +263,16 @@ sealed class InputObserver : IDisposable
 
             if (!focused)
             {
-                Array.Clear(prevDown);
+                if (wasFocused)
+                {
+                    for (int i = 0; i < WatchKeys.Length; i++)
+                    {
+                        if (prevDown[i] && WatchKeys[i].Vk is not (0x01 or 0x02))
+                            queue.Enqueue(new InputActionEvent(ms, "key_up", WatchKeys[i].Name, null, null));
+                    }
+                    Array.Clear(prevDown);
+                }
+                wasFocused = false;
                 Thread.Sleep(25);
                 continue;
             }
@@ -252,6 +282,12 @@ sealed class InputObserver : IDisposable
                 int vk = WatchKeys[i].Vk;
                 short state = WindowLocator.GetAsyncKeyState(vk);
                 bool down = (state & 0x8000) != 0;
+                if (!wasFocused)
+                {
+                    // Discard transitions that accumulated while another window had focus.
+                    prevDown[i] = down;
+                    continue;
+                }
                 bool tapped = (state & 0x0001) != 0;
 
                 if (vk is 0x01 or 0x02)
@@ -280,6 +316,7 @@ sealed class InputObserver : IDisposable
                 prevDown[i] = down;
             }
 
+            wasFocused = true;
             Thread.Sleep(10);
         }
     }
@@ -353,9 +390,8 @@ static class SessionRecorder
 
         WindowLocator.TryEnablePerMonitorDpiAwareness();
 
-        string logPath = Path.Combine(AppContext.BaseDirectory, "HyunggaHunt.log");
-        string recordingsRoot = Path.Combine(AppContext.BaseDirectory, "recordings");
-        using var log = new LiveLogger(logPath);
+        string recordingsRoot = RunFiles.Recordings;
+        using var log = new LiveLogger(RunFiles.LogPath);
         using var hud = new HudCore();
         var hotkey = new HotkeyState();
         using var hotkeyWatcher = new HotkeyWatcher(WindowLocator.GetAsyncKeyState);
@@ -376,6 +412,34 @@ static class SessionRecorder
         Stopwatch? sessionClock = null;
         long lastHeartbeatMs = -5000;
         long lastCaptureFailMs = -5000;
+
+        void SaveSession()
+        {
+            observer?.Dispose();
+            try
+            {
+                if (writer is not null)
+                {
+                    try
+                    {
+                        if (observer is not null)
+                            writer.RecordRemainingInputs(observer.Drain());
+                    }
+                    finally
+                    {
+                        writer.Dispose();
+                    }
+                    log.Write($"[저장 완료] {writer.WrittenFrames}프레임 / 스냅샷 {writer.SnapshotCount}장 | {writer.SessionDir}");
+                }
+            }
+            finally
+            {
+                observer = null;
+                writer = null;
+                capturer?.Dispose();
+                capturer = null;
+            }
+        }
 
         log.Write("==================================================");
         log.Write("  흉가 파밍 학습용 화면 + 키/클릭 동시 기록기");
@@ -403,24 +467,20 @@ static class SessionRecorder
                     if (!options.Screen)
                     {
                         targetWindow = WindowLocator.FindTargetWindow(options.WindowTitle);
-                        if (targetWindow == 0)
+                        if (targetWindow == 0 || targetWindow != WindowLocator.GetForegroundWindow())
                         {
                             string hint = string.IsNullOrWhiteSpace(options.WindowTitle)
                                 ? string.Join(", ", WindowLocator.DefaultKeywords)
                                 : options.WindowTitle;
-                            log.Write($"[대기 중] 대상 게임 창을 찾지 못했습니다. ({hint}) 게임 창을 띄운 뒤 F11을 다시 누르세요.");
+                            log.Write($"[대기 중] 게임 창을 앞으로 가져온 뒤 F11을 다시 누르세요. ({hint})");
                             hotkey.ForcePause();
                             Thread.Sleep(50);
                             continue;
                         }
                     }
 
-                    observer?.Dispose();
-                    writer?.Dispose();
-                    capturer?.Dispose();
-
                     sessionClock = Stopwatch.StartNew();
-                    string sessionDir = Path.Combine(recordingsRoot, "session_" + DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+                    string sessionDir = Path.Combine(recordingsRoot, "session_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff"));
                     capturer = new WindowCapturer(targetWindow);
                     writer = new SessionEpisodeWriter(sessionDir);
                     observer = new InputObserver(targetWindow, sessionClock);
@@ -434,16 +494,7 @@ static class SessionRecorder
                 }
                 else if (ev == HotkeyEvent.Paused)
                 {
-                    string? savedDir = writer?.SessionDir;
-                    int frames = writer?.WrittenFrames ?? 0;
-                    int snaps = writer?.SnapshotCount ?? 0;
-                    observer?.Dispose();
-                    observer = null;
-                    writer?.Dispose();
-                    writer = null;
-                    capturer?.Dispose();
-                    capturer = null;
-                    log.Write($"[녹화 중지] {frames}프레임 / 스냅샷 {snaps}장 저장 완료 | {savedDir}");
+                    SaveSession();
                 }
 
                 if (!hotkey.Running || capturer is null || writer is null || observer is null || sessionClock is null)
@@ -455,13 +506,14 @@ static class SessionRecorder
                 if (targetWindow != 0 && !WindowLocator.IsWindow(targetWindow))
                 {
                     hotkey.ForcePause();
-                    observer.Dispose();
-                    observer = null;
-                    writer.Dispose();
-                    writer = null;
-                    capturer.Dispose();
-                    capturer = null;
+                    SaveSession();
                     log.Write("[대기 중] 대상 게임 창이 닫혀 녹화를 마무리하고 대기합니다.");
+                    continue;
+                }
+
+                if (targetWindow != 0 && targetWindow != WindowLocator.GetForegroundWindow())
+                {
+                    hotkeyWatcher.SleepInterruptible(50, cts.Token);
                     continue;
                 }
 
@@ -476,6 +528,9 @@ static class SessionRecorder
                     hotkeyWatcher.SleepInterruptible(100, cts.Token);
                     continue;
                 }
+
+                if (targetWindow != 0 && targetWindow != WindowLocator.GetForegroundWindow())
+                    continue;
 
                 Mat norm = WindowLocator.Normalize1080p(raw, frame);
                 int? coordX = hud.TryReadCoordinate(norm, out int rx, out int ry) ? rx : null;
@@ -500,9 +555,7 @@ static class SessionRecorder
         }
         finally
         {
-            observer?.Dispose();
-            writer?.Dispose();
-            capturer?.Dispose();
+            SaveSession();
         }
 
         return 0;

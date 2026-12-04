@@ -5,15 +5,14 @@ static class BundledFiles
     public static void Prepare()
     {
         string beside = Path.Combine(AppContext.BaseDirectory, "Templates");
-        if (File.Exists(Path.Combine(beside, "hud", "digit-0.png")))
+        if (!RunFiles.Portable && File.Exists(Path.Combine(beside, "hud", "digit-0.png")))
         {
             TemplateDirectory = beside;
             return;
         }
 
-        string cache = Path.Combine(Path.GetTempPath(), "HyunggaHunt", "Templates");
-        Directory.CreateDirectory(cache);
         var assembly = typeof(BundledFiles).Assembly;
+        string cache = Path.Combine(Path.GetTempPath(), "HyunggaHunt", assembly.ManifestModule.ModuleVersionId.ToString("N"), "Templates");
         int extracted = 0;
         foreach (string name in assembly.GetManifestResourceNames())
         {
@@ -27,12 +26,28 @@ static class BundledFiles
 
             string relative = normalized[prefix.Length..];
             string destination = Path.Combine(cache, relative.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            using Stream? source = assembly.GetManifestResourceStream(name);
-            if (source is null)
-                continue;
-            using var target = File.Create(destination);
-            source.CopyTo(target);
+            if (!File.Exists(destination))
+            {
+                using Stream? source = assembly.GetManifestResourceStream(name);
+                if (source is null)
+                    continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                string staging = destination + "." + Guid.NewGuid().ToString("N");
+                try
+                {
+                    using (var target = File.Create(staging))
+                        source.CopyTo(target);
+                    File.Move(staging, destination);
+                }
+                catch (IOException) when (File.Exists(destination))
+                {
+                    // Another launch finished extracting this build's template first.
+                }
+                finally
+                {
+                    File.Delete(staging);
+                }
+            }
             extracted++;
         }
 

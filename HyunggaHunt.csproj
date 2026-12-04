@@ -15,13 +15,20 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(PortableSingleFile)' == 'true'">
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DefineConstants>$(DefineConstants);PORTABLE_SINGLE_FILE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="OpenCvSharp5" Version="5.1.0.20261115" />
     <PackageReference Include="OpenCvSharp5.runtime.win" Version="5.1.0.20261115" />
     <EmbeddedResource Include="Verification/fixtures/*.png" LogicalName="fixtures/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Verification/fixtures/slide-landing.jsonl" LogicalName="fixtures/slide-landing.jsonl" />
     <EmbeddedResource Include="Templates/**/*.png">
       <LogicalName>templates/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
-    <None Update="Templates/**/*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="Templates/**/*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="'$(PortableSingleFile)' != 'true'" />
   </ItemGroup>
 </Project>

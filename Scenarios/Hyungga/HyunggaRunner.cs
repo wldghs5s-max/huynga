@@ -13,6 +13,70 @@ sealed record HuntRunnerOptions
 
 static class HyunggaRunner
 {
+    internal static string HandlePopupAlert(
+        Mat? alertFrame,
+        long huntMs,
+        int cx,
+        int cy,
+        MapLocation mapLoc,
+        string reason,
+        Action releaseKeys,
+        Action pauseHotkey,
+        Action<string> writeLog,
+        Action<Action<AlertPlayResult>> playAlertAsync,
+        string clipsDir,
+        Action<string>? triggerClipSave = null,
+        Action<string>? closeTelemetry = null,
+        OverlayAlertKind alertKind = OverlayAlertKind.UnknownOverlay,
+        Action<string, string>? onAlertCaptured = null)
+    {
+        string ts = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff");
+        releaseKeys();
+        pauseHotkey();
+        string eventName = alertKind == OverlayAlertKind.None ? "진행 중단" : "팝업 감지";
+        writeLog($"[{eventName}] 유형={alertKind} | 사유={reason} | 시각={ts} (세션 {huntMs}ms) | 좌표=({cx},{cy}) | 맵={mapLoc}");
+        writeLog("[키 해제 및 정지] 모든 키 즉시 해제 및 자동사냥 일시정지 (사용자 F11 재개 대기)");
+        if (HyunggaVision.IsMenuBlockOnly(alertKind))
+        {
+            writeLog($"[메뉴 조작 차단] 유형={alertKind} | 경보음 생략(조작 차단 정지)");
+        }
+        else
+        {
+            int attempt = 0;
+            writeLog("[경고음 재생 요청] F11 재개 또는 END 종료까지 반복");
+            playAlertAsync(res => writeLog($"[Windows 재생 API 결과] 회차={++attempt} | {res.Summary}"));
+        }
+
+        string snapPath = "";
+        if (alertFrame is not null && !alertFrame.Empty())
+        {
+            try
+            {
+                Directory.CreateDirectory(clipsDir);
+                snapPath = Path.Combine(clipsDir, $"alert_{DateTime.Now:yyyyMMdd_HHmmss_fff}.png");
+                Cv2.ImEncode(".png", alertFrame, out byte[] pngBytes);
+                File.WriteAllBytes(snapPath, pngBytes);
+                writeLog($"[팝업 장면 저장] {snapPath} ({ts})");
+            }
+            catch (Exception ex)
+            {
+                writeLog($"[팝업 장면 저장 실패] {ex.Message}");
+            }
+        }
+
+        try
+        {
+            if (onAlertCaptured is not null)
+                onAlertCaptured.Invoke(reason, snapPath);
+            else
+                triggerClipSave?.Invoke(reason);
+        }
+        catch (Exception ex) { writeLog($"[팝업 클립 저장 실패] {ex.Message}"); }
+        try { closeTelemetry?.Invoke($"긴급정지: {reason}"); }
+        catch (Exception ex) { writeLog($"[세션 기록 종료 실패] {ex.Message}"); }
+        return snapPath;
+    }
+
     public static int Run(HuntRunnerOptions options)
     {
         if (!OperatingSystem.IsWindows())
@@ -23,20 +87,20 @@ static class HyunggaRunner
 
         WindowLocator.TryEnablePerMonitorDpiAwareness();
 
-        string logPath = Path.Combine(AppContext.BaseDirectory, "HyunggaHunt.log");
-        string clipsDir = Path.Combine(AppContext.BaseDirectory, "clips");
-        string recordingsRoot = Path.Combine(AppContext.BaseDirectory, "recordings");
-        using var log = new LiveLogger(logPath);
+        string recordingsRoot = RunFiles.Recordings;
+        using var log = new LiveLogger(RunFiles.LogPath);
+        using var alarm = new RepeatingAlert(AlertSound.PlayDetailed, TimeSpan.FromSeconds(3));
         using var hud = new HudCore();
         using var hyunggaHud = new HyunggaHud();
         using var vision = new HyunggaVision();
         using var monsters = new VisibleMonsterDetector();
-        using var clipRecorder = new ModalClipRecorder(clipsDir);
+        using var clipRecorder = new ModalClipRecorder(RunFiles.Clips);
         var pilot = new HyunggaPilot(new HyunggaPilotOptions
         {
             MpThreshold = options.MpThreshold,
             PickupKey = options.PickupKey,
-            EngageMonsterClusters = true
+            EngageMonsterClusters = true,
+            UseRecordedSweep = true
         });
 
         var hotkey = new HotkeyState();
@@ -54,6 +118,7 @@ static class HyunggaRunner
         log.Write($"  설정: 마력<{options.MpThreshold:P0} 시 1+7x5 | 줍기키:{options.PickupKey} | 겹사방지:(비었음) 전용");
         log.Write("  F11 : 사냥 시작 / 일시정지");
         log.Write("  END : 즉시 종료 (모든 키 즉시 해제)");
+        log.Write($"  기록 저장 위치 {RunFiles.Root}");
         log.Write("==================================================");
         log.Write("[대기 중] 게임 창을 띄운 뒤 F11 키를 눌러 시작하세요.");
 
@@ -75,10 +140,11 @@ static class HyunggaRunner
         {
             if (telemetry is null)
                 return;
-            string sumPath = telemetry.SummaryPath;
-            telemetry.SetEndReason(reason);
-            telemetry.Dispose();
+            var closing = telemetry;
             telemetry = null;
+            string sumPath = closing.SummaryPath;
+            closing.SetEndReason(reason);
+            closing.Dispose();
             log.Write($"[자가진단 저장] {sumPath}");
         }
 
@@ -90,6 +156,7 @@ static class HyunggaRunner
                 if (ev == HotkeyEvent.Exit)
                 {
                     input?.ReleaseAll();
+                    alarm.Stop();
                     CloseTelemetry("END 키 종료");
                     log.Write("[종료] END 키가 눌려 안전하게 종료합니다.");
                     break;
@@ -97,6 +164,7 @@ static class HyunggaRunner
 
                 if (ev == HotkeyEvent.Started)
                 {
+                    alarm.Stop();
                     if (!options.Screen)
                     {
                         targetWindow = WindowLocator.FindTargetWindow(options.WindowTitle);
@@ -118,6 +186,7 @@ static class HyunggaRunner
                     capturer = new WindowCapturer(targetWindow);
                     input = new InputController(targetWindow, dryRun: options.DryRun);
                     pilot.Reset();
+                    monsters.ResetTracking();
                     vision.ResetOverlayStreak();
                     huntClock = Stopwatch.StartNew();
                     firstTelemetryTick = true;
@@ -177,7 +246,11 @@ static class HyunggaRunner
                 hud.ReadVitalRatios(norm, out double hp, out double mp);
                 bool parchmentModal = hud.HasCenterParchmentDialog(norm);
                 MapLocation mapLoc = hyunggaHud.ReadMapLocation(norm);
-                bool unknownOverlay = vision.HasUnknownLargeOverlay(norm, mapLoc.Kind, parchmentModal);
+                bool dungeonTilesLoading = mapLoc.Kind == MapKind.DungeonFloor
+                    && HyunggaVision.HasUnrenderedDungeonTiles(norm, changingDungeonFloor: mapLoc.Floor != pilot.CurrentFloor);
+                OverlayAlertKind overlayKind = vision.ClassifyLargeOverlay(norm, mapLoc.Kind, parchmentModal, dungeonTilesLoading,
+                    hasCoord && pilot.WaitingForTownRender(nowMs, cx, cy));
+                bool unknownOverlay = overlayKind != OverlayAlertKind.None;
 
                 ClickTarget? emptyClick = null;
                 string modalSummary = "";
@@ -187,20 +260,21 @@ static class HyunggaRunner
                 int scanFloor = mapLoc.Kind == MapKind.DungeonFloor && mapLoc.Floor > 0
                     ? mapLoc.Floor
                     : Math.Max(1, pilot.CurrentFloor);
-                IReadOnlyList<DetectedLoot> loot = !parchmentModal && hasCoord && mapLoc.Kind == MapKind.DungeonFloor
-                    ? vision.DetectLootDrops(norm, cx, cy, scanFloor)
-                    : [];
-                DetectedPinkBalloon? pinkBalloon = !parchmentModal && hasCoord && mapLoc.Kind == MapKind.DungeonFloor
-                    ? vision.DetectPinkBalloon(norm, cx, cy, scanFloor)
-                    : null;
-
+                bool canScanPlayfield = !unknownOverlay && !dungeonTilesLoading && !parchmentModal && hasCoord && mapLoc.Kind == MapKind.DungeonFloor;
                 var here = new TilePos(cx, cy);
                 FloorSpec spec = HyunggaMaps.GetFloor(scanFloor);
-                List<TilePos> visible = !parchmentModal && hasCoord && mapLoc.Kind == MapKind.DungeonFloor
-                    ? monsters.Detect(norm, vision.ResolvePlayerProjectionOrigin(norm, scanFloor, cx, cy), here, spec)
+                Point? observedFoot = null;
+                (List<DetectedLoot> loot, DetectedPinkBalloon? pinkBalloon, Point projectionOrigin) = canScanPlayfield
+                    ? vision.ScanPlayfield(norm, spec, cx, cy, out observedFoot)
+                    : ([], null, default);
+                List<TilePos> visible = canScanPlayfield
+                    ? monsters.Detect(norm, projectionOrigin, here, spec, nowMs)
+                    : [];
+                List<TilePos> deathSkulls = canScanPlayfield
+                    ? monsters.DetectDeathSkulls(norm, projectionOrigin, here, spec)
                     : [];
                 int nearby = visible.Count(m => here.ManhattanTo(m) <= 5 && spec.HasClearSight(here, m));
-                int adjacent = visible.Count(m => here.ManhattanTo(m) <= 2 && spec.HasClearSight(here, m));
+                int adjacent = visible.Count(m => here.ManhattanTo(m) == 1 && spec.HasClearSight(here, m));
 
                 var obs = new HyunggaObservation(
                     nowMs,
@@ -221,25 +295,60 @@ static class HyunggaRunner
                     0,
                     adjacent,
                     pinkBalloon,
-                    visible);
+                    visible,
+                    deathSkulls,
+                    canScanPlayfield ? monsters.SpeakingGhostTiles : null,
+                    dungeonTilesLoading,
+                    overlayKind)
+                {
+                    PreviousSpeakerTiles = canScanPlayfield ? monsters.PreviousSpeakerTiles : null,
+                    ObservedFoot = observedFoot
+                };
 
                 HyunggaCommand cmd = pilot.Step(obs);
+                if (mapLoc.Kind == MapKind.Town && pilot.CurrentFloor == 0)
+                    monsters.ResetTracking();
                 long huntMs = huntClock?.ElapsedMilliseconds ?? nowMs;
-                telemetry?.RecordTick(norm, huntMs, obs, cmd, pilot, firstTelemetryTick);
-                firstTelemetryTick = false;
-
                 if (cmd.PauseAndAlert)
                 {
-                    input.ReleaseAll();
-                    hotkey.ForcePause();
-                    AlertSound.Play();
-                    clipRecorder.TriggerSave(cmd.AlertReason ?? "unknown");
-                    CloseTelemetry($"긴급정지: {cmd.AlertReason}");
-                    log.Write($"[긴급정지+알람] {cmd.AlertReason} | 좌표:({cx},{cy}) 맵:{mapLoc}");
+                    HandlePopupAlert(
+                        norm,
+                        huntMs,
+                        cx,
+                        cy,
+                        mapLoc,
+                        cmd.AlertReason ?? "알 수 없는 팝업",
+                        input.ReleaseAll,
+                        hotkey.ForcePause,
+                        log.Write,
+                        alarm.Start,
+                        RunFiles.Clips,
+                        triggerClipSave: null,
+                        closeTelemetry: CloseTelemetry,
+                        alertKind: overlayKind,
+                        onAlertCaptured: (r, snap) =>
+                        {
+                            telemetry?.RecordTick(norm, huntMs, obs, cmd, pilot, firstTelemetryTick, snap, overlayKind.ToString());
+                            clipRecorder.TriggerSave(r);
+                            clipRecorder.FlushPending();
+                        });
                     continue;
                 }
 
-                input.ApplyMove(cmd.Hold, cmd.Tap, cmd.Click);
+                if (hotkeyWatcher.HasPending || cts.Token.IsCancellationRequested)
+                {
+                    input.ReleaseAll();
+                    continue;
+                }
+                bool applied = input.ApplyMove(cmd.Hold, cmd.Tap, cmd.Click, cmd.TapDurationMs,
+                    accompanyingTap: cmd.PickupWithStep ? options.PickupKey : null);
+                if (applied && (cmd.PickupWithStep || cmd.Tap == options.PickupKey))
+                {
+                    string action = cmd.PickupWithStep ? "이동과 동시 줍기" : "발밑 줍기";
+                    log.Write($"[{action}] 세션 {huntClock?.ElapsedMilliseconds ?? clock.ElapsedMilliseconds}ms | {mapLoc} ({cx},{cy})");
+                }
+                telemetry?.RecordTick(norm, huntMs, obs, cmd, pilot, firstTelemetryTick);
+                firstTelemetryTick = false;
 
                 if (cmd.StatusNote != lastNote && (cmd.Tap is not null || cmd.Click is not null || nowMs - lastHeartbeatMs >= 1500))
                 {
@@ -254,7 +363,10 @@ static class HyunggaRunner
                     log.Write($"[상태] {mapLoc} ({cText}) | HP:{hp:P0} MP:{mp:P0} | 드랍:{loot.Count} | 바퀴:{pilot.CompletedLoops}");
                 }
 
-                hotkeyWatcher.SleepInterruptible(80, cts.Token);
+                // Capture cadence includes vision, telemetry and key dispatch; pay only the remaining time.
+                int remainingMs = cmd.PickupWithStep || cmd.Tap == options.PickupKey ? 0
+                    : (int)Math.Clamp(160 - (clock.ElapsedMilliseconds - nowMs), 0, 80);
+                hotkeyWatcher.SleepInterruptible(remainingMs, cts.Token);
             }
         }
         finally

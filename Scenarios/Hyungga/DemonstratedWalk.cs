@@ -3,12 +3,14 @@
 static class DemonstratedWalk
 {
     private static readonly HashSet<(int Floor, TilePos From, TilePos To)> Edges = Build();
+    private static readonly HashSet<(int Floor, TilePos From, TilePos To)> RecordedEdges = Expand(RecordedSweepWalk.Segments);
 
     public static bool Contains(int floor, TilePos from, TilePos to) => Edges.Contains((floor, from, to));
+    public static bool ContainsRecorded(int floor, TilePos from, TilePos to) =>
+        Contains(floor, from, to) || RecordedEdges.Contains((floor, from, to));
 
     private static HashSet<(int, TilePos, TilePos)> Build()
     {
-        var edges = new HashSet<(int, TilePos, TilePos)>();
         // Each segment is traversed in the demonstrated direction.
         (int X, int Y, int EndX, int EndY)[][] floors =
         [
@@ -120,6 +122,12 @@ static class DemonstratedWalk
                 (16, 7, 16, 9), (16, 9, 15, 9), (19, 15, 17, 15), (19, 15, 19, 16), (19, 21, 19, 24),
             ],
         ];
+        return Expand(floors);
+    }
+
+    private static HashSet<(int, TilePos, TilePos)> Expand((int X, int Y, int EndX, int EndY)[][] floors)
+    {
+        var edges = new HashSet<(int, TilePos, TilePos)>();
         for (int floor = 1; floor <= floors.Length; floor++)
         {
             foreach (var (x, y, endX, endY) in floors[floor - 1])

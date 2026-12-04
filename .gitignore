@@ -3,6 +3,13 @@ obj/
 .work/
 recordings/
 analysis/
+/HyunggaHunt-logs/
+/handoff/
+/Verification/fixtures/local/
+*.lnk
+*.exe
+*.avi
+*.mp4
 __pycache__/
 *.log
 *.log.old

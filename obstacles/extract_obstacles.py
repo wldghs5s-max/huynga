@@ -11,13 +11,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-ROOT = Path(r"c:\Users\wldgh\Documents\흉가")
+ROOT = Path(__file__).resolve().parent.parent
 REC_ROOT = ROOT / "bin" / "publish" / "HyunggaHunt-win-x64" / "recordings"
 OBS_DIR = ROOT / "obstacles"
 TMPL_DIR = OBS_DIR / "templates"
-SCRATCH_WALKED = Path(
-    r"C:\Users\wldgh\.gemini\antigravity\brain\541cb84e-4bfb-41e4-916f-3e07bf44b385\scratch\maps10\exact_walked_10floors.json"
-)
+SCRATCH_WALKED = Path(os.environ.get("HYUNGGA_WALKED_COORDS", ROOT / "analysis" / "exact_walked_10floors.json"))
 
 # Current + planned updated StaticBlockedRects (1..10)
 FLOORS = {

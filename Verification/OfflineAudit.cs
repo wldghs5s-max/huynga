@@ -68,22 +68,198 @@ static class OfflineAudit
 
     private static string RepoRoot => ResolveRepoRoot();
 
+    private sealed record RouteSample(int Frame, int Floor, TilePos Tile, long? Ms);
+
+    public static int RunDemonstrationRoute(string? sessionPath)
+    {
+        string recordings = Path.Combine(RepoRoot, "bin", "publish", "HyunggaHunt-win-x64", "recordings");
+        string? session = sessionPath is not null ? Path.GetFullPath(sessionPath) :
+            (Directory.Exists(recordings) ? Directory.EnumerateDirectories(recordings, "session_*") : [])
+                .Where(d => File.Exists(Path.Combine(d, "summary.txt")) && File.Exists(Path.Combine(d, "frames.jsonl"))
+                    && File.Exists(Path.Combine(d, "video.avi")) && File.Exists(Path.Combine(d, "actions.jsonl")))
+                .OrderByDescending(Path.GetFileName, StringComparer.Ordinal)
+                .FirstOrDefault();
+        if (session is null)
+        {
+            Console.Error.WriteLine("완료된 새 수동 녹화 세션을 찾지 못했습니다.");
+            return 1;
+        }
+
+        string framePath = Path.Combine(session, "frames.jsonl");
+        bool hasFrameLog = File.Exists(framePath);
+        var frameLog = new List<(long Ms, TilePos? Tile)>();
+        if (hasFrameLog)
+        {
+            foreach (string line in File.ReadLines(framePath))
+            {
+                using var row = JsonDocument.Parse(line);
+                int index = row.RootElement.GetProperty("frame").GetInt32();
+                long ms = row.RootElement.GetProperty("ms").GetInt64();
+                if (index != frameLog.Count || (index > 0 && ms < frameLog[^1].Ms))
+                    throw new InvalidDataException($"프레임 시각 정보의 순서가 맞지 않습니다. frame={index}");
+                TilePos? tile = row.RootElement.TryGetProperty("x", out var px) && px.ValueKind == JsonValueKind.Number
+                    && row.RootElement.TryGetProperty("y", out var py) && py.ValueKind == JsonValueKind.Number
+                    ? new(px.GetInt32(), py.GetInt32()) : null;
+                frameLog.Add((ms, tile));
+            }
+        }
+
+        using var video = new VideoCapture(Path.Combine(session, "video.avi"));
+        if (!video.IsOpened())
+        {
+            Console.Error.WriteLine($"수동 녹화 영상을 열 수 없습니다. {session}");
+            return 1;
+        }
+        using var hud = new HudCore();
+        using var mapHud = new HyunggaHud();
+        using var raw = new Mat();
+        using var buffer = new Mat();
+        var visits = new List<List<RouteSample>>();
+        RouteSample? pending = null;
+        int decoded = 0;
+        while (video.Read(raw) && !raw.Empty())
+        {
+            int index = decoded++;
+            Mat frame = WindowLocator.Normalize1080p(raw, buffer);
+            MapLocation map = mapHud.ReadMapLocation(frame);
+            if (map.Kind == MapKind.Unknown)
+            {
+                pending = null;
+                continue;
+            }
+
+            TilePos? observed = index < frameLog.Count ? frameLog[index].Tile :
+                hud.TryReadCoordinate(frame, out int px, out int py) ? new(px, py) : null;
+            if (observed is not { } here)
+            {
+                pending = null;
+                continue;
+            }
+            int floor = map.Kind == MapKind.Town ? 0 : map.Floor;
+            if (floor > 0)
+            {
+                FloorSpec spec = HyunggaMaps.GetFloor(floor);
+                if (here.X < 0 || here.X > spec.MaxX || here.Y < 0 || here.Y > spec.MaxY)
+                {
+                    pending = null;
+                    continue;
+                }
+            }
+            else if (here.X < 50 && here.Y < 50)
+            {
+                pending = null;
+                continue;
+            }
+
+            var sample = new RouteSample(index, floor, here, index < frameLog.Count ? frameLog[index].Ms : null);
+            if (visits.Count > 0 && visits[^1][0].Floor == floor)
+            {
+                visits[^1].Add(sample);
+                pending = null;
+            }
+            else if (pending is { } prior && prior.Floor == floor && prior.Frame == index - 1)
+            {
+                visits.Add([prior, sample]);
+                pending = null;
+            }
+            else
+            {
+                pending = sample;
+            }
+        }
+        if (hasFrameLog && decoded != frameLog.Count)
+            throw new InvalidDataException($"영상({decoded})과 프레임 시각 파일({frameLog.Count})의 개수가 다릅니다.");
+
+        string actionsPath = Path.Combine(session, "actions.jsonl");
+        var directions = frameLog.Count > 0 && File.Exists(actionsPath)
+            ? LoadActions(actionsPath).Where(a => (a.Type is "key_down" or "key_up")
+                && (a.Key is "Up" or "Down" or "Left" or "Right")).ToList()
+            : [];
+        Console.WriteLine($"수동 녹화 {Path.GetFileName(session)} | 영상 {decoded}프레임 | 실측 시각 {frameLog.Count}건");
+        int furthestFloor = 0;
+        int backtracks = 0;
+        bool completed = false;
+        bool returnedToTown = false;
+        for (int i = 0; i < visits.Count; i++)
+        {
+            var visit = visits[i];
+            int floor = visit[0].Floor;
+            int priorFloor = i == 0 ? 0 : visits[i - 1][0].Floor;
+            if (floor == 0)
+            {
+                returnedToTown |= furthestFloor == HyunggaMaps.MaxFloor && priorFloor == HyunggaMaps.MaxFloor;
+                furthestFloor = 0;
+            }
+            else if (floor == furthestFloor + 1)
+            {
+                furthestFloor = floor;
+                completed |= floor == HyunggaMaps.MaxFloor;
+            }
+            if (floor > 0 && floor < priorFloor)
+                backtracks++;
+
+            // The map title can change before the coordinate HUD leaves the old portal.
+            int start = 0;
+            if (priorFloor > 0 && floor == priorFloor + 1)
+            {
+                FloorSpec next = HyunggaMaps.GetFloor(floor);
+                TilePos oldPortal = HyunggaMaps.GetFloor(priorFloor).ExitPortal;
+                for (int candidate = 1; candidate < Math.Min(visit.Count, 6); candidate++)
+                {
+                    if (visit[candidate - 1].Tile.ManhattanTo(oldPortal) > 1
+                        || visit[candidate - 1].Tile.ManhattanTo(next.Spawn) <= 4)
+                        break;
+                    if (visit[candidate].Tile.ManhattanTo(next.Spawn) <= 4)
+                    {
+                        start = candidate;
+                        break;
+                    }
+                }
+            }
+            RouteSample first = visit[start], last = visit[^1];
+            var steps = new List<RouteSample>();
+            foreach (RouteSample sample in visit.Skip(start))
+            {
+                if (steps.Count == 0 || steps[^1].Tile != sample.Tile)
+                    steps.Add(sample);
+            }
+            string tail = string.Join(" → ", steps.TakeLast(10).Select(s =>
+                $"({s.Tile.X},{s.Tile.Y})@{(s.Ms is long ms ? $"{ms}ms" : $"f{s.Frame}")}"));
+            string label = first.Floor == 0 ? "마을" : $"{first.Floor}굴";
+            Console.WriteLine($"  {label} | 시작 ({first.Tile.X},{first.Tile.Y}) f{first.Frame} | 마지막 f{last.Frame} | 끝 구간 {tail}");
+            if (first.Floor > 0 && last.Ms is long before && i + 1 < visits.Count && visits[i + 1][0].Ms is long after)
+            {
+                string keys = string.Join(" ", directions.Where(a => a.Ms >= before - 800 && a.Ms <= after + 400)
+                    .Select(a => $"{a.Ms}ms/{a.Key}/{(a.Type == "key_down" ? "누름" : "뗌")}"));
+                Console.WriteLine($"    전환 구간 {before}–{after}ms | 방향키 {keys}");
+            }
+        }
+        Console.WriteLine($"1→10굴 순차 확인 {(completed ? "완료" : "미완료")} | 이전 굴로 되돌아간 전환 {backtracks}건");
+        Console.WriteLine($"10굴 후 마을 복귀 {(returnedToTown ? "확인" : "미확인")}");
+        return completed ? 0 : 1;
+    }
+
     private static string ResolveRepoRoot()
     {
-        string? dir = Environment.CurrentDirectory;
-        while (dir is not null)
+        foreach (string seed in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
         {
-            if (File.Exists(Path.Combine(dir, "HyunggaHunt.csproj")))
-                return dir;
-            dir = Directory.GetParent(dir)?.FullName;
+            for (string? dir = seed; dir is not null; dir = Directory.GetParent(dir)?.FullName)
+                if (File.Exists(Path.Combine(dir, "HyunggaHunt.csproj")))
+                    return dir;
         }
-        return @"c:\Users\wldgh\Documents\흉가";
+        return Environment.CurrentDirectory;
     }
 
     public static int Run(string phase)
     {
         if (phase == "sim")
             return HyunggaStressTest.RunSuite4PhysicsSimulation(null);
+        if (phase == "followup")
+            return HyunggaStressTest.RunFollowUpReproductionSuite();
+        if (phase == "recorded")
+            return HyunggaStressTest.RunRecordedSweepSuite();
+        if (phase == "entry")
+            return HyunggaStressTest.RunDungeonEntryRegression();
 
         string root = RepoRoot;
         string recRoot = Path.Combine(root, "bin", "publish", "HyunggaHunt-win-x64", "recordings");

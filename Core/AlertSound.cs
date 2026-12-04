@@ -1,5 +1,14 @@
 using System.Runtime.InteropServices;
 
+readonly record struct AlertPlayResult(
+    bool Success,
+    bool EndpointVolumeUpdated,
+    uint WaveOutResult,
+    bool PlaySoundReturned,
+    int LastWin32Error,
+    bool FallbackBeepUsed,
+    string Summary);
+
 static class AlertSound
 {
     private static readonly byte[] AlarmWav = BuildAlarm();
@@ -11,7 +20,7 @@ static class AlertSound
             return "알림음은 Windows에서만 납니다.";
 
         bool wave = waveOutSetVolume(0, 0xFFFFFFFF) == 0;
-        bool endpoint = TrySetEndpointFullVolume();
+        bool endpoint = TrySetEndpointFullVolume(out _);
         if (endpoint)
             return "팝업 알림은 헤드셋(기본 소리 장치)으로 내고, 그 음량을 최대로 올렸습니다.";
         if (wave)
@@ -19,54 +28,85 @@ static class AlertSound
         return "팝업 알림음을 재생합니다. Windows 볼륨을 올려 두세요.";
     }
 
-    public static void Play()
+    public static AlertPlayResult PlayDetailed()
     {
         if (!OperatingSystem.IsWindows())
+            return new(false, false, 0, false, 0, false, "Windows 전용 API 미지원");
+
+        lock (Gate)
+        {
+            bool endpoint = TrySetEndpointFullVolume(out string output);
+            uint waveOut = waveOutSetVolume(0, 0xFFFFFFFF);
+            bool played = PlaySound(AlarmWav, 0, 0x0004 | 0x0002);
+            int win32Err = played ? 0 : Marshal.GetLastWin32Error();
+            bool fallbackBeep = false;
+            if (!played)
+                fallbackBeep = MessageBeep(0x00000010);
+
+            bool ok = played || fallbackBeep;
+            string summary = $"PlaySound={played}(err={win32Err}), waveOutSetVolume={waveOut}, endpointMaxVol={endpoint}, fallbackBeep={fallbackBeep}, endpoints=[{output}]";
+            return new(ok, endpoint, waveOut, played, win32Err, fallbackBeep, summary);
+        }
+    }
+
+    public static void Play(Action<AlertPlayResult>? onComplete = null)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            onComplete?.Invoke(new(false, false, 0, false, 0, false, "Windows 전용 API 미지원"));
             return;
+        }
 
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            if (!Monitor.TryEnter(Gate))
-                return;
             try
             {
-                TrySetEndpointFullVolume();
-                waveOutSetVolume(0, 0xFFFFFFFF);
-                PlaySound(AlarmWav, 0, 0x0004 | 0x0002);
+                AlertPlayResult result = PlayDetailed();
+                onComplete?.Invoke(result);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-            }
-            finally
-            {
-                Monitor.Exit(Gate);
+                onComplete?.Invoke(new(false, false, 0, false, -1, false, $"예외={ex.GetType().Name}:{ex.Message}"));
             }
         });
     }
 
-    private static bool TrySetEndpointFullVolume()
+    private static bool TrySetEndpointFullVolume(out string output)
     {
         bool updatedAny = false;
+        var devices = new List<string>();
+        IMMDeviceEnumerator? enumerator = null;
         try
         {
-            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
             Guid iid = new("5CDF2C82-841E-4546-9722-0CF74078229A");
             foreach (int role in new[] { 0, 1 })
             {
+                IMMDevice? device = null;
+                object? activated = null;
                 try
                 {
-                    if (enumerator.GetDefaultAudioEndpoint(0, role, out IMMDevice device) != 0 || device is null)
+                    if (enumerator.GetDefaultAudioEndpoint(0, role, out device) != 0 || device is null)
                         continue;
-                    if (device.Activate(ref iid, 23, 0, out object activated) != 0 || activated is not IAudioEndpointVolume volume)
+                    if (device.Activate(ref iid, 23, 0, out activated) != 0 || activated is not IAudioEndpointVolume volume)
                         continue;
 
                     Guid context = Guid.Empty;
                     volume.SetMute(false, ref context);
                     if (volume.SetMasterVolumeLevelScalar(1f, ref context) == 0)
                         updatedAny = true;
+                    device.GetId(out string id);
+                    string level = volume.GetMasterVolumeLevelScalar(out float v) == 0 ? $"{v:P0}" : "?";
+                    string mute = volume.GetMute(out bool m) == 0 ? m.ToString() : "?";
+                    devices.Add($"role={role} id={id} volume={level} mute={mute}");
                 }
                 catch (Exception)
                 {
+                }
+                finally
+                {
+                    if (activated is not null) Marshal.ReleaseComObject(activated);
+                    if (device is not null) Marshal.ReleaseComObject(device);
                 }
             }
             return updatedAny;
@@ -74,6 +114,11 @@ static class AlertSound
         catch (Exception)
         {
             return updatedAny;
+        }
+        finally
+        {
+            output = string.Join(" | ", devices);
+            if (enumerator is not null) Marshal.ReleaseComObject(enumerator);
         }
     }
 
@@ -158,6 +203,9 @@ static class AlertSound
     [DllImport("winmm.dll", SetLastError = true)]
     private static extern bool PlaySound(byte[] sound, nint module, uint flags);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool MessageBeep(uint uType);
+
     [ComImport]
     [Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
     private class MMDeviceEnumerator
@@ -179,6 +227,8 @@ static class AlertSound
     private interface IMMDevice
     {
         [PreserveSig] int Activate(ref Guid iid, uint classContext, nint activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+        [PreserveSig] int OpenPropertyStore(uint access, out nint store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
 
     [ComImport]

@@ -48,18 +48,19 @@ sealed class InputController : IDisposable
 
     public GameKey? ActiveHold { get; private set; }
 
-    public void ApplyMove(GameKey? hold, GameKey? tap = null, ClickTarget? click = null)
+    public bool ApplyMove(GameKey? hold, GameKey? tap = null, ClickTarget? click = null, int tapDurationMs = 30,
+        GameKey? accompanyingTap = null)
     {
         if (!OperatingSystem.IsWindows() || dryRun)
         {
             ActiveHold = hold;
-            return;
+            return false;
         }
 
         if (targetWindow != 0 && GetForegroundWindow() != targetWindow)
         {
             ReleaseAll();
-            return;
+            return false;
         }
 
         if (click is ClickTarget target)
@@ -70,12 +71,32 @@ sealed class InputController : IDisposable
                 Thread.Sleep(110);
         }
 
+        if (tap is GameKey direction && accompanyingTap is GameKey pickup)
+        {
+            if (ActiveHold != direction)
+                ReleaseAll();
+
+            // Keep an existing hold in the same direction continuous through the last step.
+            try
+            {
+                return SendPickupStep(direction, pickup, tapDurationMs, SendCheckedKey, Thread.Sleep);
+            }
+            finally
+            {
+                ActiveHold = null;
+            }
+        }
+
         long nowMs = Environment.TickCount64;
+        bool releasedHold = false;
         if (ActiveHold != hold)
         {
             GameKey? previous = ActiveHold;
             if (previous is GameKey prevKey)
+            {
                 SendKey(prevKey, keyUp: true);
+                releasedHold = true;
+            }
             ActiveHold = hold;
             if (hold is GameKey next)
             {
@@ -92,7 +113,12 @@ sealed class InputController : IDisposable
         }
 
         if (tap is GameKey tapKey)
-            Tap(tapKey);
+        {
+            if (releasedHold && hold is null)
+                Thread.Sleep(20);
+            Tap(tapKey, tapDurationMs);
+        }
+        return true;
     }
 
     public void ReleaseAll()
@@ -105,16 +131,38 @@ sealed class InputController : IDisposable
         ActiveHold = null;
     }
 
-    public void Tap(GameKey key)
+    public void Tap(GameKey key, int durationMs = 30)
     {
         if (!OperatingSystem.IsWindows() || dryRun)
             return;
         SendKey(key, keyUp: false);
-        Thread.Sleep(30);
+        Thread.Sleep(Math.Clamp(durationMs, 15, 200));
         SendKey(key, keyUp: true);
     }
 
     public void Dispose() => ReleaseAll();
+
+    internal static bool SendPickupStep(GameKey direction, GameKey pickup, int durationMs,
+        Func<GameKey, bool, bool> send, Action<int> wait)
+    {
+        bool sent = false;
+        try
+        {
+            if (send(pickup, false))
+            {
+                wait(15);
+                sent = send(direction, false);
+                if (sent)
+                    wait(Math.Clamp(durationMs, 15, 200));
+            }
+        }
+        finally
+        {
+            sent &= send(pickup, true);
+            sent &= send(direction, true);
+        }
+        return sent;
+    }
 
     private void PerformClick(ClickTarget click)
     {
@@ -133,12 +181,18 @@ sealed class InputController : IDisposable
         }
     }
 
-    private static void SendKey(GameKey key, bool keyUp)
+    private static void SendKey(GameKey key, bool keyUp) =>
+        _ = SendCheckedKey(key, keyUp);
+
+    private static bool SendCheckedKey(GameKey key, bool keyUp) =>
+        SendInput(1, [KeyInput(key, keyUp)], Marshal.SizeOf<NativeInput>()) == 1;
+
+    private static NativeInput KeyInput(GameKey key, bool keyUp)
     {
         ushort vk = VirtualKey(key);
         ushort scan = (ushort)MapVirtualKey(vk, 0);
         uint flags = (IsExtended(key) ? KeyEventFExtendedKey : 0u) | (keyUp ? KeyEventFKeyUp : 0u);
-        var input = new NativeInput
+        return new NativeInput
         {
             Type = InputKeyboard,
             Data = new InputUnion
@@ -151,7 +205,6 @@ sealed class InputController : IDisposable
                 }
             }
         };
-        _ = SendInput(1, [input], Marshal.SizeOf<NativeInput>());
     }
 
     private static void SendMouseClick()

@@ -3,6 +3,7 @@ using System.Text;
 sealed class LiveLogger : IDisposable
 {
     private readonly StreamWriter? writer;
+    private readonly object gate = new();
 
     public string LogPath { get; }
 
@@ -44,7 +45,8 @@ sealed class LiveLogger : IDisposable
     {
         try
         {
-            writer?.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}");
+            lock (gate)
+                writer?.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {line}");
         }
         catch
         {
