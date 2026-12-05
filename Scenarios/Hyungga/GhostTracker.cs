@@ -20,6 +20,9 @@ sealed class GhostTracker
         lastFrameMs = -1;
     }
 
+    public void RetainUnidentifiedSpeakers(HashSet<TilePos> identified) =>
+        tracks.RemoveAll(t => !t.Spoken || identified.Contains(t.Tile));
+
     public void Update(HashSet<TilePos> observed, HashSet<TilePos> speaking, FloorSpec spec, long now)
     {
         PreviousSpeakerTiles.Clear();
@@ -30,7 +33,7 @@ sealed class GhostTracker
         var missing = new List<Track>();
         foreach (Track track in tracks)
         {
-            if (track.LastSeen == lastFrameMs && unassigned.Remove(track.Tile))
+            if (now - track.LastSeen <= 1500 && unassigned.Remove(track.Tile))
             {
                 track.LastSeen = now;
                 track.Spoken |= speaking.Contains(track.Tile);
@@ -60,8 +63,19 @@ sealed class GhostTracker
             TilePos next = candidates.First().Destination;
             if (candidates.Count() != 1 || sources[next].Count() != 1)
             {
-                tracks.Remove(track);
-                continue;
+                // Prefer a unique 1-tile step before treating multi-frame dist==2 overlap as ambiguous.
+                var nearDests = candidates.Where(c => track.Tile.ManhattanTo(c.Destination) <= 1).ToList();
+                if (nearDests.Count == 1
+                    && sources[nearDests[0].Destination].Count(s => s.Track.Tile.ManhattanTo(nearDests[0].Destination) <= 1) == 1
+                    && unassigned.Contains(nearDests[0].Destination))
+                {
+                    next = nearDests[0].Destination;
+                }
+                else
+                {
+                    tracks.Remove(track);
+                    continue;
+                }
             }
             if (track.Tile != next && (track.Spoken || speaking.Contains(next)))
                 PreviousSpeakerTiles.Add(track.Tile);

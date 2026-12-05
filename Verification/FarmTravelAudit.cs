@@ -239,7 +239,8 @@ static class FarmTravelAudit
         bool sent = InputController.SendPickupStep(GameKey.Left, GameKey.Comma, 60,
             (key, up) => { edges.Add((key, up, clock)); return true; }, ms => clock += ms);
         bool ordered = sent && edges.SequenceEqual(new[] { (GameKey.Comma, false, 0),
-            (GameKey.Left, false, 15), (GameKey.Comma, true, 75), (GameKey.Left, true, 75) });
+            (GameKey.Comma, true, 15), (GameKey.Left, false, 15), (GameKey.Left, true, 75),
+            (GameKey.Comma, false, 215), (GameKey.Comma, true, 230), (GameKey.Left, true, 230) });
         int failures = ordered ? 0 : 1;
         foreach (var (hp, expected) in new[] { (.68, GameKey.Comma), (.30, GameKey.Digit7) })
         {
@@ -473,8 +474,10 @@ static class FarmTravelAudit
             if (row.Ms < starts[window]) continue;
             long elapsed = row.Ms - starts[window];
             var cmd = pilot.Step(ObserveTrace(row));
-            if (!cmd.PauseAndAlert && elapsed < 30_000) continue;
-            bool stopped = elapsed is >= 20_000 and < 30_000 && cmd.PauseAndAlert
+            // First window: repeated target loss during combat. Second: attempted moves into an obstruction.
+            long expectedAlarmMs = window == 0 ? 90_000 : 20_000;
+            if (!cmd.PauseAndAlert && elapsed < expectedAlarmMs + 10_000) continue;
+            bool stopped = elapsed >= expectedAlarmMs && elapsed < expectedAlarmMs + 10_000 && cmd.PauseAndAlert
                 && cmd.Hold is null && cmd.Tap is null && cmd.StatusNote.Contains("같은 칸 진행 정체");
             Console.WriteLine($"F5 011227 trace {starts[window]}ms: elapsed={elapsed} stopped={stopped}");
             if (stopped) passed++;

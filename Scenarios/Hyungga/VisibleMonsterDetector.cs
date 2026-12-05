@@ -14,6 +14,8 @@ sealed class VisibleMonsterDetector : IDisposable
     private readonly Mat deadScores = new();
     private readonly GhostTracker ghosts = new();
     private readonly GhostTracker eyes = new();
+    private readonly GhostTracker flames = new();
+    private readonly GhostTracker standaloneSpeakers = new();
     private readonly HashSet<TilePos> ignoredTiles = [];
     private readonly HashSet<TilePos> previousSpeakerTiles = [];
     public IReadOnlyCollection<TilePos> PreviousSpeakerTiles => previousSpeakerTiles;
@@ -25,6 +27,8 @@ sealed class VisibleMonsterDetector : IDisposable
     {
         ghosts.Clear();
         eyes.Clear();
+        flames.Clear();
+        standaloneSpeakers.Clear();
         ignoredTiles.Clear();
         previousSpeakerTiles.Clear();
         speakingGhostFloor = 0;
@@ -90,8 +94,10 @@ sealed class VisibleMonsterDetector : IDisposable
         var tiles = new HashSet<TilePos>();
         var ghostTiles = new HashSet<TilePos>();
         var eyeTiles = new HashSet<TilePos>();
+        var flameTiles = new HashSet<TilePos>();
         var ghostBalloons = new HashSet<TilePos>();
         var eyeBalloons = new HashSet<TilePos>();
+        var flameBalloons = new HashSet<TilePos>();
         foreach (Sprite sprite in sprites)
         {
             Cv2.MatchTemplate(gray, sprite.Gray, scores, TemplateMatchModes.CCoeffNormed);
@@ -111,7 +117,11 @@ sealed class VisibleMonsterDetector : IDisposable
                     && tile.X >= 0 && tile.Y >= 0 && tile.X <= spec.MaxX && tile.Y <= spec.MaxY)
                 {
                     if (sprite.Kind == MonsterKind.Flame)
-                        tiles.Add(tile);
+                    {
+                        flameTiles.Add(tile);
+                        if (HasSpeechBalloon(frame, x, y))
+                            flameBalloons.Add(tile);
+                    }
                     else
                     {
                         bool eye = sprite.Kind == MonsterKind.Eye;
@@ -124,6 +134,27 @@ sealed class VisibleMonsterDetector : IDisposable
                     new Point(point.X + 8, point.Y + 8), Scalar.All(-1), -1);
             }
         }
+
+        // Catch speaking monsters whose sprite missed template matching due to hit-flash, occlusion, or edge clipping.
+        var standaloneBalloonTiles = DetectStandaloneSpeechBalloons(frame, foot, here, spec);
+        var observedSprites = new HashSet<TilePos>(ghostTiles);
+        observedSprites.UnionWith(eyeTiles);
+        observedSprites.UnionWith(flameTiles);
+        var observations = new HashSet<TilePos>(observedSprites);
+        observations.UnionWith(standaloneBalloonTiles);
+        standaloneSpeakers.Update(observations, standaloneBalloonTiles, spec, elapsedMs ?? 0);
+        // A balloon without a body may acquire a species on a later frame.
+        // Once identified, only that species tracker owns its speech history.
+        foreach (var track in standaloneSpeakers.Tracks)
+        {
+            if (!track.Spoken || !observedSprites.Contains(track.Tile)) continue;
+            TilePos tile = track.Tile;
+            if (ghostTiles.Contains(tile)) ghostBalloons.Add(tile);
+            else if (eyeTiles.Contains(tile)) eyeBalloons.Add(tile);
+            else flameBalloons.Add(tile);
+        }
+        standaloneSpeakers.RetainUnidentifiedSpeakers(observedSprites);
+
         ignoredTiles.Clear();
         previousSpeakerTiles.Clear();
         void AddTrackedSpecies(GhostTracker tracker, HashSet<TilePos> observations, HashSet<TilePos> speaking)
@@ -140,55 +171,326 @@ sealed class VisibleMonsterDetector : IDisposable
         }
         AddTrackedSpecies(ghosts, ghostTiles, ghostBalloons);
         AddTrackedSpecies(eyes, eyeTiles, eyeBalloons);
-        // A different species can occupy a speaker's last known tile after occlusion.
+        AddTrackedSpecies(flames, flameTiles, flameBalloons);
+
+        previousSpeakerTiles.UnionWith(standaloneSpeakers.PreviousSpeakerTiles);
+        foreach (var track in standaloneSpeakers.Tracks)
+            ignoredTiles.Add(track.Tile);
+
+        // Old tracks can share a tile with a newly visible, silent monster of another species.
         ignoredTiles.ExceptWith(tiles);
+        tiles.ExceptWith(standaloneBalloonTiles);
+        ignoredTiles.UnionWith(standaloneBalloonTiles);
         previousSpeakerTiles.ExceptWith(tiles);
         return tiles.ToList();
     }
 
     private static bool HasSpeechBalloon(Mat frame, int x, int footY)
     {
-        // Reject the speaker, not other ghosts under the same wide caption. The
-        // balloon has two bright borders 33–34 px apart and a tail over the sprite.
-        bool checkLeft = x - 68 >= View.Left;
-        bool checkRight = x + 68 < View.Right;
-        if ((!checkLeft && !checkRight) || footY > View.Bottom + 30)
+        // Speech balloons are 1-line (32..36px) or 2-line (57..62px) bright rectangles centered above
+        // the speaker's head with a centered V-tail protruding downward below the bottom border.
+        int minBottom = Math.Max(View.Top + 34, footY - 142);
+        int maxBottom = Math.Min(View.Bottom - 8, footY - 72);
+        if (minBottom > maxBottom || x < View.Left || x >= View.Right)
             return false;
 
-        int firstTop = Math.Max(View.Top, footY - 164);
-        int lastTop = Math.Min(View.Bottom - 41, footY - 125);
-        for (int top = firstTop; top <= lastTop; top++)
+        int searchLeft = Math.Max(View.Left, x - 140);
+        int searchRight = Math.Min(View.Right - 1, x + 140);
+        for (int bottom = minBottom; bottom <= maxBottom; bottom++)
         {
-            if (!HasBrightBorder(frame, x, top, checkLeft, checkRight))
+            if (!TryGetBorderSpanNear(frame, bottom, x, searchLeft, searchRight, out int bLeft, out int bRight))
                 continue;
-            for (int bottom = top + 33; bottom <= top + 34; bottom++)
+            int width = bRight - bLeft + 1;
+            if (width < 44)
+                continue;
+            int cx = (bLeft + bRight) / 2;
+            if (!HasBalloonTail(frame, bottom, cx, x))
+                continue;
+
+            foreach (int h in new[] { 33, 34, 35, 32, 58, 59, 60, 57, 61 })
             {
-                if (!HasBrightBorder(frame, x, bottom, checkLeft, checkRight))
+                int top = bottom - h;
+                if (top < View.Top)
                     continue;
-                for (int dx = -12; dx <= 12; dx++)
-                {
-                    if (x + dx >= View.Left && x + dx < View.Right
-                        && IsBorderPixel(frame.At<Vec3b>(bottom + 5, x + dx))
-                        && IsBorderPixel(frame.At<Vec3b>(bottom + 6, x + dx)))
-                        return true;
-                }
+                if (!HasMatchingTopAndDarkInterior(frame, top, bottom, bLeft, bRight)
+                    || FindBorderTailX(frame, top, bLeft, bRight, false, -1).HasValue)
+                    continue;
+                return true;
             }
         }
         return false;
     }
 
-    private static bool HasBrightBorder(Mat frame, int x, int y, bool checkLeft, bool checkRight)
+    private static bool TryGetBorderSpanNear(Mat frame, int y, int anchorX, int minX, int maxX, out int left, out int right)
     {
-        if ((checkLeft && !IsBorderPixel(frame.At<Vec3b>(y, x - 56)))
-            || (checkRight && !IsBorderPixel(frame.At<Vec3b>(y, x + 56))))
-            return false;
-        int left = 0, right = 0;
-        for (int dx = 8; dx <= 68; dx += 4)
+        left = right = -1;
+        int startX = -1;
+        for (int probe = -22; probe <= 22; probe += 2)
         {
-            if (checkLeft && IsBorderPixel(frame.At<Vec3b>(y, x - dx))) left++;
-            if (checkRight && IsBorderPixel(frame.At<Vec3b>(y, x + dx))) right++;
+            int px = anchorX + probe;
+            if (px >= minX && px <= maxX && IsBorderPixel(frame.At<Vec3b>(y, px)))
+            {
+                startX = px;
+                break;
+            }
         }
-        return (!checkLeft || left >= 12) && (!checkRight || right >= 12);
+        if (startX < 0)
+            return false;
+
+        left = startX;
+        int gaps = 0;
+        for (int px = startX - 1; px >= minX; px--)
+        {
+            if (IsBorderPixel(frame.At<Vec3b>(y, px)))
+            {
+                left = px;
+                gaps = 0;
+            }
+            else if (++gaps > 3)
+                break;
+        }
+        right = startX;
+        gaps = 0;
+        for (int px = startX + 1; px <= maxX; px++)
+        {
+            if (IsBorderPixel(frame.At<Vec3b>(y, px)))
+            {
+                right = px;
+                gaps = 0;
+            }
+            else if (++gaps > 3)
+                break;
+        }
+        return right - left + 1 >= 44;
+    }
+
+    private static bool HasMatchingTopAndDarkInterior(Mat frame, int top, int bottom, int bLeft, int bRight)
+    {
+        int x0 = Math.Max(View.Left, bLeft + 2);
+        int x1 = Math.Min(View.Right - 1, bRight - 2);
+        if (x1 - x0 < 36)
+            return false;
+
+        int topHits = 0, topTotal = 0;
+        for (int px = x0; px <= x1; px += 2)
+        {
+            if (IsBorderPixel(frame.At<Vec3b>(top, px)))
+                topHits++;
+            topTotal++;
+        }
+        // Tolerate left-edge clipping when overlapping the top-left buff box (x < 296, y < 166).
+        bool buffClip = top < 166 && bLeft < 296;
+        int requiredHits = buffClip ? Math.Min(topTotal / 2, 18) : (topTotal * 65) / 100;
+        if (topTotal == 0 || topHits < Math.Max(14, requiredHits))
+            return false;
+
+        int midY = (top + bottom) / 2;
+        int dark = 0, interiorSamples = 0;
+        for (int px = Math.Max(View.Left, bLeft + 6); px <= Math.Min(View.Right - 1, bRight - 6); px += 3)
+        {
+            Vec3b p = frame.At<Vec3b>(midY, px);
+            if ((p.Item0 + p.Item1 + p.Item2) / 3 < 148)
+                dark++;
+            interiorSamples++;
+        }
+        return interiorSamples > 0 && dark * 100 >= interiorSamples * 38;
+    }
+
+    private static bool HasThinBorderContrast(Mat frame, int top, int bottom, int tl, int tr, int bLeft, int bRight, out bool isCrispTailless)
+    {
+        isCrispTailless = false;
+        int ix0 = Math.Max(View.Left, Math.Max(tl, bLeft) + 8);
+        int ix1 = Math.Min(View.Right - 1, Math.Min(tr, bRight) - 8);
+        if (ix1 - ix0 < 24)
+            return false;
+
+        int inTopDark = 0, inBotDark = 0, outTopBright = 0, total = 0;
+        int inTopY = Math.Min(View.Bottom - 1, top + 3);
+        int inBotY = Math.Max(View.Top, bottom - 3);
+        int outTopY = Math.Max(View.Top, top - 2);
+        for (int px = ix0; px <= ix1; px += 3)
+        {
+            Vec3b pt = frame.At<Vec3b>(inTopY, px);
+            if ((pt.Item0 + pt.Item1 + pt.Item2) / 3 < 128)
+                inTopDark++;
+            Vec3b pb = frame.At<Vec3b>(inBotY, px);
+            if ((pb.Item0 + pb.Item1 + pb.Item2) / 3 < 128)
+                inBotDark++;
+            if (IsBorderPixel(frame.At<Vec3b>(outTopY, px)))
+                outTopBright++;
+            total++;
+        }
+        if (total == 0
+            || inTopDark * 100 < total * 55
+            || inBotDark * 100 < total * 35
+            || outTopBright * 100 > total * 40)
+            return false;
+
+        isCrispTailless = bRight - bLeft + 1 >= 120
+            && inTopDark * 100 >= total * 85
+            && inBotDark * 100 >= total * 80
+            && outTopBright * 100 <= total * 15;
+        return true;
+    }
+
+    private static bool HasCleanBottomOutsideSides(Mat frame, int bottom, int bLeft, int bRight, int centerX,
+        int maxBrightPercent = 28, bool ignoreTailZone = true)
+    {
+        int y = Math.Min(View.Bottom - 1, bottom + 5);
+        int bright = 0, total = 0;
+        for (int px = Math.Max(View.Left, bLeft + 4); px <= Math.Min(View.Right - 1, bRight - 4); px += 3)
+        {
+            if (ignoreTailZone && Math.Abs(px - centerX) <= 14)
+                continue;
+            if (IsBorderPixel(frame.At<Vec3b>(y, px)))
+                bright++;
+            total++;
+        }
+        return total == 0 || bright * 100 <= total * maxBrightPercent;
+    }
+
+    private static bool HasBalloonTail(Mat frame, int border, int centerX, int spriteX, int direction = 1)
+    {
+        int xLo = Math.Max(View.Left, Math.Min(centerX, spriteX) - 18);
+        int xHi = Math.Min(View.Right - 1, Math.Max(centerX, spriteX) + 18);
+        int tailRows = 0;
+        for (int offset = 4; offset <= 8; offset++)
+        {
+            int y = border + direction * offset;
+            if (y < View.Top || y >= View.Bottom) continue;
+            bool rowHit = false;
+            for (int px = xLo; px <= xHi; px++)
+            {
+                if (IsBorderPixel(frame.At<Vec3b>(y, px)))
+                {
+                    rowHit = true;
+                    break;
+                }
+            }
+            if (rowHit)
+                tailRows++;
+        }
+        return tailRows >= 2;
+    }
+
+    private static int? FindBorderTailX(Mat frame, int border, int bLeft, int bRight, bool buffClip, int direction)
+    {
+        int xStart = Math.Max(View.Left, bLeft + (buffClip ? 12 : 24));
+        int xEnd = Math.Min(View.Right - 1, bRight - 24);
+        int bMid = (bLeft + bRight) / 2;
+        int? bestX = null;
+        int bestDist = int.MaxValue;
+        int gapStart = -1;
+        for (int px = xStart; px <= xEnd; px++)
+        {
+            if (!IsBorderPixel(frame.At<Vec3b>(border, px)))
+            {
+                if (gapStart < 0)
+                    gapStart = px;
+                continue;
+            }
+            if (gapStart >= 0)
+            {
+                int gapLen = px - gapStart;
+                if (gapLen is >= 4 and <= 14)
+                {
+                    int gapMidX = (gapStart + px - 1) / 2;
+                    int dist = Math.Abs(gapMidX - bMid);
+                    if (dist < bestDist && HasBalloonTail(frame, border, gapMidX, gapMidX, direction))
+                    {
+                        bestDist = dist;
+                        bestX = gapMidX;
+                    }
+                }
+                gapStart = -1;
+            }
+        }
+        return bestX;
+    }
+
+    private static HashSet<TilePos> DetectStandaloneSpeechBalloons(Mat frame, Point foot, TilePos here, FloorSpec spec)
+    {
+        var result = new HashSet<TilePos>();
+        if (frame.Width != 1920 || frame.Height != 1080 || frame.Type() != MatType.CV_8UC3)
+            return result;
+
+        int stride = (int)frame.Step();
+        byte[] rowBuf = new byte[View.Width * 3];
+        var runs = new List<(int Y, int Left, int Right)>();
+        for (int ry = 4; ry < View.Height - 16; ry++)
+        {
+            nint ptr = frame.Data + ((View.Top + ry) * stride) + (View.Left * 3);
+            System.Runtime.InteropServices.Marshal.Copy(ptr, rowBuf, 0, rowBuf.Length);
+            int runStart = -1;
+            int lastHit = -1;
+            for (int rx = 0; rx < View.Width; rx++)
+            {
+                int off = rx * 3;
+                byte b = rowBuf[off], g = rowBuf[off + 1], r = rowBuf[off + 2];
+                bool ok = b >= 200 && g >= 200 && r >= 200 && Math.Abs(r - b) <= 46;
+                if (ok)
+                {
+                    if (runStart < 0) runStart = rx;
+                    lastHit = rx;
+                }
+                else if (runStart >= 0 && rx - lastHit > 12)
+                {
+                    if (lastHit - runStart + 1 >= 44)
+                        runs.Add((View.Top + ry, View.Left + runStart, View.Left + lastHit));
+                    runStart = -1;
+                }
+            }
+            if (runStart >= 0 && lastHit - runStart + 1 >= 44)
+                runs.Add((View.Top + ry, View.Left + runStart, View.Left + lastHit));
+        }
+
+        var kept = new List<(int Top, int Left)>();
+        foreach (var bRun in runs)
+        {
+            if (bRun.Right - bRun.Left + 1 < 90)
+                continue;
+            bool matchedTop = false;
+            foreach (var tRun in runs)
+            {
+                int h = bRun.Y - tRun.Y;
+                if (h is not ((>= 31 and <= 36) or (>= 56 and <= 62)))
+                    continue;
+                int ov = Math.Min(tRun.Right, bRun.Right) - Math.Max(tRun.Left, bRun.Left);
+                if (ov < 44 || Math.Abs(tRun.Right - bRun.Right) > 36)
+                    continue;
+                if (!HasMatchingTopAndDarkInterior(frame, tRun.Y, bRun.Y, bRun.Left, bRun.Right))
+                    continue;
+                if (!HasThinBorderContrast(frame, tRun.Y, bRun.Y, tRun.Left, tRun.Right, bRun.Left, bRun.Right, out bool isCrispTailless))
+                    continue;
+                bool buffClip = tRun.Y < 166 && bRun.Left < 296;
+                int? topTailX = FindBorderTailX(frame, tRun.Y, tRun.Left, tRun.Right, buffClip, -1);
+                int? tailGapX = topTailX ?? FindBorderTailX(frame, bRun.Y, bRun.Left, bRun.Right, buffClip, 1);
+                int cx = tailGapX ?? (bRun.Left + bRun.Right) / 2;
+                bool hasTail = tailGapX is not null || HasBalloonTail(frame, bRun.Y, cx, cx);
+                if (!hasTail && (!isCrispTailless || !HasCleanBottomOutsideSides(frame, bRun.Y, bRun.Left, bRun.Right, cx, maxBrightPercent: 10, ignoreTailZone: false)))
+                    continue;
+                if (hasTail && !HasCleanBottomOutsideSides(frame, bRun.Y, bRun.Left, bRun.Right, cx))
+                    continue;
+                if (kept.Any(k => Math.Abs(k.Top - tRun.Y) <= 14 && Math.Abs(k.Left - bRun.Left) <= 40))
+                {
+                    matchedTop = true;
+                    break;
+                }
+                kept.Add((tRun.Y, bRun.Left));
+                // At the top of the viewport the caption flips below its owner.
+                int estFootY = topTailX.HasValue ? tRun.Y - 16 : bRun.Y + 106;
+                var tile = new TilePos(
+                    here.X + (int)Math.Round((cx - foot.X) / 54.0),
+                    here.Y + (int)Math.Round((estFootY - foot.Y) / 54.0));
+                if (tile != here && tile.X >= 0 && tile.Y >= 0 && tile.X <= spec.MaxX && tile.Y <= spec.MaxY)
+                    result.Add(tile);
+                matchedTop = true;
+                break;
+            }
+            if (matchedTop)
+                continue;
+        }
+        return result;
     }
 
     private static bool IsBorderPixel(Vec3b bgr) =>

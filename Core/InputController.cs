@@ -22,7 +22,10 @@ enum GameKey
     Digit6,
     Digit7,
     Digit8,
-    Digit9
+    Digit9,
+    Delete,
+    Numpad8,
+    NumpadDivide
 }
 
 readonly record struct ClickTarget(int X, int Y, bool DoubleClick = false);
@@ -49,7 +52,7 @@ sealed class InputController : IDisposable
     public GameKey? ActiveHold { get; private set; }
 
     public bool ApplyMove(GameKey? hold, GameKey? tap = null, ClickTarget? click = null, int tapDurationMs = 30,
-        GameKey? accompanyingTap = null)
+        GameKey? accompanyingTap = null, Func<bool>? interrupted = null)
     {
         if (!OperatingSystem.IsWindows() || dryRun)
         {
@@ -79,7 +82,10 @@ sealed class InputController : IDisposable
             // Keep an existing hold in the same direction continuous through the last step.
             try
             {
-                return SendPickupStep(direction, pickup, tapDurationMs, SendCheckedKey, Thread.Sleep);
+                return SendPickupStep(direction, pickup, tapDurationMs,
+                    (key, up) => (up || (interrupted?.Invoke() != true
+                        && (targetWindow == 0 || GetForegroundWindow() == targetWindow)))
+                        && SendCheckedKey(key, up), Thread.Sleep);
             }
             finally
             {
@@ -140,28 +146,86 @@ sealed class InputController : IDisposable
         SendKey(key, keyUp: true);
     }
 
-    public void Dispose() => ReleaseAll();
+    private static readonly GameKey[] CombatSequence =
+        [GameKey.Digit3, GameKey.Delete, GameKey.Digit3, GameKey.Numpad8, GameKey.Digit3, GameKey.NumpadDivide, GameKey.Digit3];
+    private CancellationTokenSource? combatStop;
+    private Thread? combatWorker;
+
+    public void StartCombatRepeat(Func<bool> interrupted)
+    {
+        if (combatWorker is not null || dryRun || !OperatingSystem.IsWindows())
+            return;
+
+        combatStop = new CancellationTokenSource();
+        CancellationToken token = combatStop.Token;
+        combatWorker = new Thread(() =>
+        {
+            int index = 0;
+            while (!token.IsCancellationRequested)
+            {
+                if (interrupted() || (targetWindow != 0 && GetForegroundWindow() != targetWindow))
+                {
+                    token.WaitHandle.WaitOne(21);
+                    continue;
+                }
+                GameKey key = CombatSequence[index];
+                bool pressed = SendCheckedKey(key, keyUp: false);
+                try { token.WaitHandle.WaitOne(15); }
+                finally
+                {
+                    if (pressed) SendKey(key, keyUp: true);
+                }
+                index = (index + 1) % CombatSequence.Length;
+                token.WaitHandle.WaitOne(6);
+            }
+        }) { IsBackground = true, Name = "Combat key repeat" };
+        combatWorker.Start();
+    }
+
+    public void StopCombatRepeat()
+    {
+        if (combatStop is null)
+            return;
+
+        combatStop.Cancel();
+        combatWorker!.Join();
+        combatStop.Dispose();
+        combatStop = null;
+        combatWorker = null;
+    }
+
+    public void Dispose()
+    {
+        StopCombatRepeat();
+        ReleaseAll();
+    }
 
     internal static bool SendPickupStep(GameKey direction, GameKey pickup, int durationMs,
         Func<GameKey, bool, bool> send, Action<int> wait)
     {
-        bool sent = false;
+        bool TapAndRelease(GameKey key, int milliseconds)
+        {
+            if (!send(key, false))
+                return false;
+            bool released;
+            try { wait(milliseconds); }
+            finally { released = send(key, true); }
+            return released;
+        }
+
         try
         {
-            if (send(pickup, false))
-            {
-                wait(15);
-                sent = send(direction, false);
-                if (sent)
-                    wait(Math.Clamp(durationMs, 15, 200));
-            }
+            if (!TapAndRelease(pickup, 15) || !TapAndRelease(direction, Math.Clamp(durationMs, 15, 100)))
+                return false;
+            // Leave time for the one-tile move to settle without waiting for another HUD frame.
+            wait(140);
+            return TapAndRelease(pickup, 15);
         }
         finally
         {
-            sent &= send(pickup, true);
-            sent &= send(direction, true);
+            // The direction may already have been held before this sequence.
+            send(direction, true);
         }
-        return sent;
     }
 
     private void PerformClick(ClickTarget click)
@@ -240,11 +304,14 @@ sealed class InputController : IDisposable
         GameKey.Digit7 => 0x37,
         GameKey.Digit8 => 0x38,
         GameKey.Digit9 => 0x39,
+        GameKey.Delete => 0x2E,
+        GameKey.Numpad8 => 0x68,
+        GameKey.NumpadDivide => 0x6F,
         _ => throw new ArgumentOutOfRangeException(nameof(key), key, "지원하지 않는 키입니다.")
     };
 
     private static bool IsExtended(GameKey key) =>
-        key is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right or GameKey.RightControl;
+        key is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right or GameKey.RightControl or GameKey.Delete or GameKey.NumpadDivide;
 
     [DllImport("user32.dll")]
     private static extern nint GetForegroundWindow();

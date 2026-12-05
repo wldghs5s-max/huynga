@@ -175,7 +175,7 @@ sealed class HyunggaVision : IDisposable
             int w = stats.At<int>(i, (int)ConnectedComponentsTypes.Width);
             int h = stats.At<int>(i, (int)ConnectedComponentsTypes.Height);
             int area = stats.At<int>(i, (int)ConnectedComponentsTypes.Area);
-            if (w is >= 42 and <= 96 && h is >= 50 and <= 125 && area >= 200)
+            if (w is >= 42 and <= 104 && h is >= 50 and <= 125 && area >= 200)
             {
                 int bx = stats.At<int>(i, (int)ConnectedComponentsTypes.Left) + search.X;
                 int by = stats.At<int>(i, (int)ConnectedComponentsTypes.Top) + search.Y;
@@ -219,7 +219,7 @@ sealed class HyunggaVision : IDisposable
         FloorSpec spec = HyunggaMaps.GetFloor(floor > 0 ? floor : 1);
         Point playerFoot = ResolvePlayerProjectionOrigin(frame1080p, spec.Floor, coordX, coordY);
         PreparePlayfield(frame1080p);
-        return DetectPreparedLoot(frame1080p, spec, coordX, coordY, playerFoot, out _);
+        return DetectPreparedLoot(frame1080p, spec, coordX, coordY, playerFoot, out _, out _);
     }
 
     public (List<DetectedLoot> Loot, DetectedPinkBalloon? Balloon, Point Origin) ScanPlayfield(
@@ -231,8 +231,8 @@ sealed class HyunggaVision : IDisposable
     {
         Point origin = ResolvePlayerProjectionOrigin(frame1080p, spec.Floor, coordX, coordY);
         PreparePlayfield(frame1080p);
-        return (DetectPreparedLoot(frame1080p, spec, coordX, coordY, origin, out observedFoot),
-            DetectPreparedBalloon(spec, coordX, coordY, origin), origin);
+        return (DetectPreparedLoot(frame1080p, spec, coordX, coordY, origin, out observedFoot, out Rect box),
+            DetectPreparedBalloon(spec, coordX, coordY, origin, box), origin);
     }
 
     private void PreparePlayfield(Mat frame1080p)
@@ -262,12 +262,13 @@ sealed class HyunggaVision : IDisposable
         return new Point(fallback.X, top + match.Y * 2 - 14 + (coordY - 18) * 54);
     }
 
-    private List<DetectedLoot> DetectPreparedLoot(Mat frame1080p, FloorSpec spec, int coordX, int coordY, Point playerFoot, out Point? observedFoot)
+    private List<DetectedLoot> DetectPreparedLoot(Mat frame1080p, FloorSpec spec, int coordX, int coordY, Point playerFoot, out Point? observedFoot, out Rect detectedBox)
     {
         var drops = new List<DetectedLoot>();
         if (spec.Floor == 9 && coordY >= 13)
             playerFoot = ResolveF9LootOrigin(frame1080p, playerFoot, coordY);
         bool foundBox = TryLocatePlayerBox(frame1080p, playerFoot, out Point spriteFoot, out Rect playerBox);
+        detectedBox = playerBox;
         observedFoot = foundBox && playerBox.Height >= 96 ? spriteFoot : null;
 
         bool InsidePlayerSprite(int px, int py) => playerBox.Width > 0
@@ -471,10 +472,11 @@ sealed class HyunggaVision : IDisposable
         FloorSpec spec = HyunggaMaps.GetFloor(floor > 0 ? floor : 1);
         Point playerFoot = ResolvePlayerProjectionOrigin(frame1080p, spec.Floor, coordX, coordY);
         PreparePlayfield(frame1080p);
-        return DetectPreparedBalloon(spec, coordX, coordY, playerFoot);
+        TryLocatePlayerBox(frame1080p, playerFoot, out _, out Rect box);
+        return DetectPreparedBalloon(spec, coordX, coordY, playerFoot, box);
     }
 
-    private DetectedPinkBalloon? DetectPreparedBalloon(FloorSpec spec, int coordX, int coordY, Point playerFoot)
+    private DetectedPinkBalloon? DetectPreparedBalloon(FloorSpec spec, int coordX, int coordY, Point playerFoot, Rect box)
     {
         Cv2.InRange(pfHsv, new Scalar(164, 95, 175), new Scalar(179, 215, 255), pinkBalloonMask);
         Cv2.MorphologyEx(pinkBalloonMask, pinkBalloonMask, MorphTypes.Close, closeKernel);
@@ -494,7 +496,7 @@ sealed class HyunggaVision : IDisposable
 
             int px = (int)Math.Round(centroids.At<double>(i, 0)) + PlayfieldRect.X;
             int py = (int)Math.Round(centroids.At<double>(i, 1)) + PlayfieldRect.Y;
-            if (Math.Abs(px - playerFoot.X) <= 22 && Math.Abs(py - (playerFoot.Y - 45)) <= 35)
+            if (box.Contains(new Point(px, py)) || (Math.Abs(px - playerFoot.X) <= 22 && Math.Abs(py - (playerFoot.Y - 45)) <= 35))
                 continue;
 
             int dtx = (int)Math.Round((px - playerFoot.X) / TileWidthPx);

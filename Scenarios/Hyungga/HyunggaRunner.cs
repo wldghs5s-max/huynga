@@ -155,6 +155,7 @@ static class HyunggaRunner
                 HotkeyEvent ev = hotkeyWatcher.Poll(hotkey);
                 if (ev == HotkeyEvent.Exit)
                 {
+                    input?.StopCombatRepeat();
                     input?.ReleaseAll();
                     alarm.Stop();
                     CloseTelemetry("END 키 종료");
@@ -206,6 +207,7 @@ static class HyunggaRunner
                 }
                 else if (ev == HotkeyEvent.Paused)
                 {
+                    input?.StopCombatRepeat();
                     input?.ReleaseAll();
                     CloseTelemetry("F11 일시정지");
                     log.Write($"[일시정지] F11 입력으로 멈췄습니다. (바퀴:{pilot.CompletedLoops}, 줍기:{pilot.PickupsAttempted}, 공력:{pilot.SustainsTriggered})");
@@ -219,6 +221,7 @@ static class HyunggaRunner
 
                 if (targetWindow != 0 && !WindowLocator.IsWindow(targetWindow))
                 {
+                    input?.StopCombatRepeat();
                     input.ReleaseAll();
                     hotkey.ForcePause();
                     CloseTelemetry("게임 창 닫힘");
@@ -229,6 +232,7 @@ static class HyunggaRunner
                 long nowMs = clock.ElapsedMilliseconds;
                 if (!capturer.TryCapture(raw) || raw.Empty())
                 {
+                    input?.StopCombatRepeat();
                     input.ReleaseAll();
                     if (nowMs - lastCaptureFailMs >= 1000)
                     {
@@ -311,6 +315,7 @@ static class HyunggaRunner
                 long huntMs = huntClock?.ElapsedMilliseconds ?? nowMs;
                 if (cmd.PauseAndAlert)
                 {
+                    input.StopCombatRepeat();
                     HandlePopupAlert(
                         norm,
                         huntMs,
@@ -337,11 +342,20 @@ static class HyunggaRunner
 
                 if (hotkeyWatcher.HasPending || cts.Token.IsCancellationRequested)
                 {
+                    input?.StopCombatRepeat();
                     input.ReleaseAll();
                     continue;
                 }
+                if (canScanPlayfield && cmd.Click is null)
+                    input.StartCombatRepeat(() => hotkeyWatcher.HasPending || cts.IsCancellationRequested);
+                else
+                    input.StopCombatRepeat();
+
                 bool applied = input.ApplyMove(cmd.Hold, cmd.Tap, cmd.Click, cmd.TapDurationMs,
-                    accompanyingTap: cmd.PickupWithStep ? options.PickupKey : null);
+                    accompanyingTap: cmd.PickupWithStep ? options.PickupKey : null,
+                    interrupted: () => hotkeyWatcher.HasPending || cts.IsCancellationRequested);
+                if (applied && cmd.PickupWithStep)
+                    pilot.RecordCompletedPickupStep(huntClock?.ElapsedMilliseconds ?? huntMs);
                 if (applied && (cmd.PickupWithStep || cmd.Tap == options.PickupKey))
                 {
                     string action = cmd.PickupWithStep ? "이동과 동시 줍기" : "발밑 줍기";

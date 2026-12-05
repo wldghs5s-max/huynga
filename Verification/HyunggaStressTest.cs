@@ -1367,23 +1367,23 @@ static class HyunggaStressTest
         }
 
         // Verify 바람의나라 vertical-only tree obstacle + 2-tile sprite occlusion committed looting!
-        // Loot is at (10,10); moving Up from (10,11) or Down from (10,9) is blocked by a tree,
-        // AND standing at (10,11) hides the loot behind the tall player sprite (drops == []).
-        // Side entry (11,10)->Left and (9,10)->Right are open!
+        // Loot is at (13,10); moving Up from (13,11) or Down from (13,9) is blocked by a tree,
+        // AND standing at (13,11) hides the loot behind the tall player sprite (drops == []).
+        // Side entry (14,10)->Left and (12,10)->Right are open!
         {
             var treePilot = new HyunggaPilot();
-            int px = 10, py = 13;
+            int px = 13, py = 13;
             bool pickedTreeLoot = false;
             long ms = 0;
             for (int tick = 0; tick < 120; tick++, ms += 80)
             {
-                bool occluded = (px == 10 && (py == 11 || py == 12));
+                bool occluded = (px == 13 && (py == 11 || py == 12));
                 IReadOnlyList<DetectedLoot> treeDrops = (pickedTreeLoot || occluded)
                     ? []
-                    : [new DetectedLoot(LootKind.Hobak, new(10, 10), 700, 350, Math.Abs(10 - px) + Math.Abs(10 - py), 100)];
+                    : [new DetectedLoot(LootKind.Hobak, new(13, 10), 700, 350, Math.Abs(13 - px) + Math.Abs(13 - py), 100)];
                 var tobs = new HyunggaObservation(ms, true, px, py, 1.0, 0.9, new(MapKind.DungeonFloor, 2, 1.0), false, null, "", treeDrops, 0, false, 10);
                 HyunggaCommand tcmd = treePilot.Step(tobs);
-                if (tcmd.Tap == GameKey.Comma && px == 10 && py == 10)
+                if (tcmd.Tap == GameKey.Comma && px == 13 && py == 10)
                 {
                     pickedTreeLoot = true;
                     break;
@@ -1393,7 +1393,7 @@ static class HyunggaStressTest
                 {
                     int nx = px + (mk == GameKey.Right ? 1 : mk == GameKey.Left ? -1 : 0);
                     int ny = py + (mk == GameKey.Down ? 1 : mk == GameKey.Up ? -1 : 0);
-                    bool verticalBlocked = (px == 10 && py == 11 && mk == GameKey.Up) || (px == 10 && py == 9 && mk == GameKey.Down);
+                    bool verticalBlocked = (px == 13 && py == 11 && mk == GameKey.Up) || (px == 13 && py == 9 && mk == GameKey.Down);
                     if (!verticalBlocked && nx is >= 1 and <= 28 && ny is >= 0 and <= 30)
                     {
                         px = nx;
@@ -2113,6 +2113,8 @@ static class HyunggaStressTest
         failures += RunSubPc193814And194348RegressionSuite();
         failures += RunLatestSubPc203403And210212RegressionSuite();
         failures += RunDec03RegressionSuite();
+        failures += RunDec04RegressionSuite();
+        failures += RunDec05RegressionSuite();
         failures += RunSubPc215601LootRegression();
         failures += RunLateSubPcLootAndAlertsRegression();
         failures += RunSubPc1130CombatAndLootRegression();
@@ -3997,6 +3999,348 @@ static class HyunggaStressTest
         return failures;
     }
 
+    private static int RunDec04RegressionSuite()
+    {
+        Console.WriteLine("\n[Dec04 Repro] 가짜몹(2줄/불귀신/섬광가림/추적유실/근접유지) / 벽비빔(미등록벽/2틱우회) / 줍기(이동오투영/도착1칸/발밑유예)");
+        int failures = 0;
+        void Check(bool ok, string msg)
+        {
+            if (!ok)
+            {
+                Console.WriteLine($"  실패 [Dec04] {msg}");
+                failures++;
+            }
+        }
+
+        string casesRoot = Path.Combine(OfflineAuditRepoRootOrNull()!, "analysis", "replay-cases");
+        var liveOpts = new HyunggaPilotOptions { UseRecordedSweep = true, EngageMonsterClusters = true };
+        static HyunggaObservation MakeObs(long ms, int floor, int x, int y,
+            IReadOnlyList<DetectedLoot>? drops = null,
+            IReadOnlyList<TilePos>? mobs = null,
+            IReadOnlyCollection<TilePos>? speakers = null,
+            IReadOnlyList<TilePos>? skulls = null,
+            Point? foot = null) =>
+            new(ms, true, x, y, 1.0, 0.90, new(MapKind.DungeonFloor, floor, 1.0), false, null, "",
+                drops ?? [], mobs?.Count ?? 0, false, VisibleMonsters: mobs, DeathSkulls: skulls, IgnoredMonsterTiles: speakers)
+            { ObservedFoot = foot };
+
+        // 1. Dec 4 fake-mob speech balloon detection across 2-line, Flame, buff-clipped, flash-occluded & player skill balloon non-FP
+        if (Directory.Exists(casesRoot))
+        {
+            using var hud = new HudCore();
+            using var vision = new HyunggaVision();
+            var balloonCases = new (string Rel, int Floor, string Label, bool VerifyNotSelf)[]
+            {
+                ("hunt_20261204_230318/0009_36624ms_stuck.png", 1, "230318 F1 2줄 처녀귀신", false),
+                ("hunt_20261204_230506/0063_303726ms_stuck.png", 5, "230506 F5 2줄 불귀신", false),
+                ("hunt_20261204_230506/0124_664762ms_stuck.png", 9, "230506 F9 섬광 가림 달걀귀신", false),
+                ("hunt_20261204_230506/0134_734665ms_stuck.png", 10, "230506 F10 처녀귀신", false),
+                ("hunt_20261204_232502/0008_73832ms_loot_try.png", 1, "232502 F1 2줄 처녀귀신", false),
+                ("hunt_20261204_232502/0030_224525ms_stuck.png", 3, "232502 F3 2줄 달걀귀신", false),
+                ("hunt_20261204_232502/0050_364788ms_stuck.png", 5, "232502 F5 좁은 불귀신", false),
+                ("hunt_20261204_232502/0067_466669ms_stuck.png", 6, "232502 F6 버프겹침 달걀귀신", false),
+                ("hunt_20261204_232502/0150_1029997ms_loot_try.png", 2, "232502 F2 2줄 달걀귀신+자체스킬 비오탐", true),
+            };
+            foreach (var (rel, fl, label, verifyNotSelf) in balloonCases)
+            {
+                string p = Path.Combine(casesRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(p)) continue;
+                using var im = Cv2.ImDecode(File.ReadAllBytes(p), ImreadModes.Color);
+                Check(hud.TryReadCoordinate(im, out int cx, out int cy), $"{label} 좌표 판독");
+                using var mobDet = new VisibleMonsterDetector();
+                FloorSpec spec = HyunggaMaps.GetFloor(fl);
+                Point foot = vision.ResolvePlayerProjectionOrigin(im, fl, cx, cy);
+                List<TilePos> vis = mobDet.Detect(im, foot, new(cx, cy), spec, 1000);
+                Check(mobDet.SpeakingGhostTiles.Count >= 1
+                    && mobDet.SpeakingGhostTiles.All(t => !vis.Contains(t))
+                    && (!verifyNotSelf || !mobDet.SpeakingGhostTiles.Contains(new TilePos(cx, cy))),
+                    $"{label} 발화 가짜몹 제외 실패 (speakers={string.Join(",", mobDet.SpeakingGhostTiles)}, vis={string.Join(",", vis)})");
+            }
+            Console.WriteLine("  [Dec04 말풍선 탐지] 2줄/불귀신/버프겹침/섬광가림/플레이어스킬 구분 PASS");
+        }
+
+        // 2. GhostTracker multi-candidate persistence & unkillable silent mob safeguard
+        {
+            var gt = new GhostTracker();
+            FloorSpec f9 = RecordedSweep.GetFloor(9);
+            TilePos spk = new(7, 10), neighbor = new(7, 11);
+            gt.Update([spk, neighbor], [spk], f9, 1613021);
+            // Adjacent neighbor shifts & speaker occludes briefly
+            gt.Update([neighbor], [], f9, 1613538);
+            gt.Update([spk, neighbor, new(7, 9)], [], f9, 1614137);
+            Check(gt.Tracks.Any(t => t.Spoken && t.Tile == spk),
+                $"232502 F9 (7,10) 발화 가짜몹 인접혼선 후 추적 유지 실패 ({string.Join(",", gt.Tracks.Select(t => $"{t.Tile}:{t.Spoken}"))})");
+
+            var p = new HyunggaPilot(liveOpts);
+            TilePos lone = new(21, 10);
+            p.Step(MakeObs(1000, 8, 22, 10));
+            bool stayed = true;
+            for (long t = 1240; t <= 7000; t += 240)
+            {
+                var command = p.Step(MakeObs(t, 8, 22, 10, mobs: [lone]));
+                stayed &= command.Hold is null && command.Tap is null && !command.PauseAndAlert;
+            }
+            var released = p.Step(MakeObs(7240, 8, 22, 10, mobs: [], speakers: [lone]));
+            Check(stayed && (released.Hold ?? released.Tap) is not null, "살아 있는 마지막 몹 유지, 발화 확인 시 즉시 순회");
+
+        }
+
+        // 3. Static walls/edges & 2-tick combat wall-rubbing detour
+        {
+            Check(RecordedSweep.GetFloor(6).IsStaticBlocked(new(11, 20))
+                && RecordedSweep.GetFloor(6).IsStaticBlocked(new(11, 19))
+                && RecordedSweep.GetFloor(6).IsStaticBlocked(new(9, 14))
+                && RecordedSweep.GetFloor(6).IsStaticBlocked(new(9, 15))
+                && RecordedSweep.GetFloor(2).IsStaticBlocked(new(11, 10))
+                && RecordedSweep.GetFloor(2).IsStaticBlocked(new(10, 9))
+                && RecordedSweep.GetFloor(2).IsStaticBlocked(new(25, 10))
+                && RecordedSweep.GetFloor(2).IsStaticBlocked(new(10, 20))
+                && RecordedSweep.GetFloor(3).IsStaticBlocked(new(6, 16))
+                && RecordedSweep.GetFloor(7).IsStaticBlocked(new(22, 9))
+                && !RecordedSweep.GetFloor(3).CanStep(new(18, 21), GameKey.Up)
+                && !RecordedSweep.GetFloor(3).CanStep(new(20, 20), GameKey.Up)
+                && !RecordedSweep.GetFloor(3).CanStep(new(14, 22), GameKey.Up)
+                && !RecordedSweep.GetFloor(8).CanStep(new(17, 17), GameKey.Up)
+                && !RecordedSweep.GetFloor(10).CanStep(new(7, 19), GameKey.Up)
+                && !RecordedSweep.GetFloor(10).CanStep(new(18, 20), GameKey.Down)
+                && RecordedSweep.GetFloor(4).CanStep(new(5, 2), GameKey.Up, allowExitPortal: true),
+                "Dec04 검증 벽/간선 차단 및 F4 출구 개방");
+
+            var pWall = new HyunggaPilot(liveOpts);
+            pWall.Step(MakeObs(1000, 5, 15, 15));
+            TilePos reachableViaDetour = new(17, 17);
+            GameKey? firstDir = null;
+            int sameDirTries = 0;
+            bool detouredAway = false;
+            for (long t = 1260; t <= 4200; t += 260)
+            {
+                // Suppose (15,15)'s initial approach edge is blocked at runtime by an unlisted obstacle while reaching (17,17)
+                var cmd = pWall.Step(MakeObs(t, 5, 15, 15, mobs: [reachableViaDetour, new(17, 16)]));
+                GameKey? mv = cmd.Hold ?? (cmd.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right ? cmd.Tap : null);
+                if (mv is null) continue;
+                firstDir ??= mv;
+                if (mv == firstDir) sameDirTries++;
+                else
+                {
+                    detouredAway = true;
+                    break;
+                }
+            }
+            Check(detouredAway && sameDirTries is >= 3 and <= 4,
+                $"교전 벽비빔 3~4틱 내 즉시 우회/해제 (firstDir={firstDir}, sameDirTries={sameDirTries}, detoured={detouredAway})");
+            Console.WriteLine($"  [Dec04 벽비빔 차단] 신규 벽/간선 + 교전 {sameDirTries}틱 우회 PASS");
+        }
+
+        // 4. Loot scrollShifted fix, forward arrival correction & underfoot non-suppression
+        {
+            // 4a. 230506 F9 (15,8)->(15,9) landing sees Jinhobak 1 tile ahead at (15,10): must correct to (15,10) & pick it up
+            var pF9 = new HyunggaPilot(liveOpts);
+            pF9.Step(MakeObs(643538, 9, 13, 8, drops: [new(LootKind.Jinhobak, new(15, 8), 864, 429, 2, 500)], foot: new(756, 429)));
+            pF9.Step(MakeObs(644085, 9, 15, 8, drops: [new(LootKind.Jinhobak, new(15, 9), 756, 483, 1, 500)], foot: new(756, 429)));
+            pF9.Step(MakeObs(644458, 9, 15, 8, drops: [new(LootKind.Jinhobak, new(15, 9), 756, 483, 1, 500)], foot: new(756, 429)));
+            var cLand = pF9.Step(MakeObs(644655, 9, 15, 9, drops: [new(LootKind.Jinhobak, new(15, 10), 756, 483, 1, 500)], foot: new(756, 429)));
+            var cStep10 = pF9.Step(MakeObs(645000, 9, 15, 10, drops: [new(LootKind.Jinhobak, new(15, 10), 756, 429, 0, 500)], foot: new(756, 429)));
+            Check((cLand.Tap == GameKey.Down || cLand.Hold == GameKey.Down) && cStep10.Tap == GameKey.Comma,
+                $"230506 F9 (15,9) 착지 시 전방 진호박(15,10) 보정 수거 (land={cLand.Hold}/{cLand.Tap}:{cLand.StatusNote}, arrive={cStep10.Tap})");
+
+            // Two distinct drops coexisted before the step. The first becomes occluded underfoot.
+            var pair = new HyunggaPilot(liveOpts);
+            pair.Step(MakeObs(643538, 9, 13, 8, drops: [new(LootKind.Jinhobak, new(15, 8), 864, 429, 2, 500)], foot: new(756, 429)));
+            DetectedLoot first = new(LootKind.Jinhobak, new(15, 9), 756, 483, 1, 500);
+            DetectedLoot second = new(LootKind.Jinhobak, new(15, 10), 756, 537, 2, 500);
+            pair.Step(MakeObs(644085, 9, 15, 8, drops: [first, second], foot: new(756, 429)));
+            var approach = pair.Step(MakeObs(644458, 9, 15, 8, drops: [first, second], foot: new(756, 429)));
+            int y = 9, picked = 0;
+            for (long t = 644655; t < 647000 && picked < 2; t += 250)
+            {
+                var cmd = pair.Step(MakeObs(t, 9, 15, y, drops: [second with { PixelY = 429 + (10-y)*54 }], foot: new(756, 429)));
+                if (cmd.Tap == GameKey.Comma && y == 9 + picked) picked++;
+                if ((cmd.Hold ?? cmd.Tap) == GameKey.Down) y++;
+            }
+            Check(approach.PickupWithStep && picked == 2, $"앞뒤 진호박 두 칸 각각 착지 쉼표 (picked={picked})");
+
+            // 4b. 232502 F1 (2,18)->(3,18): after unconfirmed at (2,18) [!SeenAtArrival], stepping onto underfoot (3,18) must pick up!
+            var pF1 = new HyunggaPilot(liveOpts);
+            pF1.Step(MakeObs(933524, 1, 2, 17, drops: [new(LootKind.Jinhobak, new(2, 18), 756, 483, 1, 500)], foot: new(756, 429)));
+            pF1.Step(MakeObs(933743, 1, 2, 18, drops: [], foot: new(756, 429))); // Comma (SeenAtArrival=false)
+            pF1.Step(MakeObs(934010, 1, 2, 18, drops: [], foot: new(756, 429))); // >250ms review: 미확인 종료
+            var cUnder = pF1.Step(MakeObs(934200, 1, 3, 18, drops: [new(LootKind.Jinhobak, new(3, 18), 756, 429, 0, 500)], foot: new(756, 429)));
+            Check(cUnder.Tap == GameKey.Comma,
+                $"232502 F1 미확인 종료 후 인접 발밑 진호박(3,18) 미차단 줍기 (cmd={cUnder.Hold}/{cUnder.Tap}:{cUnder.StatusNote})");
+
+            // 4c. 232502 F2 (12,9)->(13,9) while moving Up: opposite/perp offset must NOT lock onto stale (12,9)
+            var pF2 = new HyunggaPilot(liveOpts);
+            pF2.Step(MakeObs(1028727, 2, 10, 12, drops: [new(LootKind.Hobak, new(12, 9), 864, 267, 5, 400)], foot: new(756, 429)));
+            pF2.Step(MakeObs(1029078, 2, 12, 12, drops: [new(LootKind.Hobak, new(13, 9), 810, 267, 4, 400)], foot: new(756, 429)));
+            pF2.Step(MakeObs(1029407, 2, 12, 11, drops: [new(LootKind.Hobak, new(13, 9), 810, 321, 3, 400)], foot: new(756, 429)));
+            var cF2 = pF2.Step(MakeObs(1029767, 2, 12, 10, drops: [new(LootKind.Hobak, new(13, 9), 810, 375, 2, 400)], foot: new(756, 429)));
+            Check(cF2.StatusNote.Contains("13, Y = 9"),
+                $"232502 F2 (12,9)->(13,9) 직교 오투영 표적 전환 ({cF2.StatusNote})");
+            Console.WriteLine("  [Dec04 줍기 보정] F9 전방1칸/F1 발밑미차단/F2 오투영전환 PASS");
+        }
+
+        return failures;
+    }
+
+    private static int RunDec05RegressionSuite()
+    {
+        Console.WriteLine("\n[Dec05 Repro] 백색섬광 말풍선 오탐 차단 / 회복중 벽오판 방지 / F8·F10 미등록벽 / 4면 포위 장기 교전·처치 후 순회");
+        int failures = 0;
+        void Check(bool ok, string msg)
+        {
+            if (!ok)
+            {
+                Console.WriteLine($"  실패 [Dec05] {msg}");
+                failures++;
+            }
+        }
+
+        string casesRoot = Path.Combine(OfflineAuditRepoRootOrNull()!, "analysis", "replay-cases");
+        var liveOpts = new HyunggaPilotOptions { UseRecordedSweep = true, EngageMonsterClusters = true };
+        static HyunggaObservation MakeObs(long ms, int floor, int x, int y,
+            double hp = 1.0, double mp = 0.90,
+            IReadOnlyList<TilePos>? mobs = null) =>
+            new(ms, true, x, y, hp, mp, new(MapKind.DungeonFloor, floor, 1.0), false, null, "",
+                [], mobs?.Count ?? 0, false, VisibleMonsters: mobs);
+
+        // 1. White spell-flash must NOT trigger standalone speech balloons around the player
+        if (Directory.Exists(casesRoot))
+        {
+            using var hud = new HudCore();
+            using var vision = new HyunggaVision();
+            var flashCases = new (string Rel, int Floor, string Label, int MinExpected, TilePos? ExpectedReal, bool RejectAdjacent)[]
+            {
+                ("hunt_20261205_021950/0004_10184ms_stuck.png", 5, "021950 F5 섬광+상단 달걀귀신", 1, null, true),
+                ("hunt_20261205_021950/0005_13110ms_stuck.png", 5, "021950 F5 운룡섬광 비오탐", 0, null, true),
+                ("hunt_20261205_021950/0007_43773ms_stuck.png", 5, "021950 F5 타격섬광 비오탐", 0, null, true),
+                ("hunt_20261205_014402/0005_19135ms_stuck.png", 1, "014402 F1 섬광 비오탐+우하단 처녀귀신(29,14)", 1, new(29, 14), true),
+            };
+            foreach (var (rel, fl, label, minExpected, expectedReal, rejectAdj) in flashCases)
+            {
+                string p = Path.Combine(casesRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(p)) continue;
+                using var im = Cv2.ImDecode(File.ReadAllBytes(p), ImreadModes.Color);
+                Check(hud.TryReadCoordinate(im, out int cx, out int cy), $"{label} 좌표 판독");
+                var here = new TilePos(cx, cy);
+                using var mobDet = new VisibleMonsterDetector();
+                FloorSpec spec = HyunggaMaps.GetFloor(fl);
+                Point foot = vision.ResolvePlayerProjectionOrigin(im, fl, cx, cy);
+                mobDet.Detect(im, foot, here, spec, 1000);
+                int adjFp = rejectAdj ? mobDet.SpeakingGhostTiles.Count(t => t.ManhattanTo(here) <= 2) : 0;
+                bool exactOk = expectedReal is not TilePos er || mobDet.SpeakingGhostTiles.Contains(er);
+                Check(adjFp == 0
+                    && (minExpected == 0 ? mobDet.SpeakingGhostTiles.Count == 0 : mobDet.SpeakingGhostTiles.Count >= minExpected)
+                    && exactOk,
+                    $"{label} 말풍선 판정 오류 (here={here}, speakers={string.Join(",", mobDet.SpeakingGhostTiles)})");
+            }
+            Console.WriteLine("  [Dec05 섬광 비오탐] 인접 백색섬광 0오탐 + 실제 말풍선 유지 PASS");
+        }
+
+        // Embedded native-pixel crops remain available on a fresh checkout.
+        {
+            using var detector = new VisibleMonsterDetector();
+            using var vision = new HyunggaVision();
+            var floor = HyunggaMaps.GetFloor(1);
+            using var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+            void LoadCrop(string name)
+            {
+                using var source = typeof(HyunggaStressTest).Assembly.GetManifestResourceStream($"fixtures/{name}.png")
+                    ?? throw new InvalidDataException(name);
+                using var buffer = new MemoryStream();
+                source.CopyTo(buffer);
+                using var crop = Cv2.ImDecode(buffer.ToArray(), ImreadModes.Color);
+                using var region = new Mat(frame, new Rect(360, 46, crop.Width, crop.Height));
+                crop.CopyTo(region);
+            }
+            foreach (var (name, here, actual, wrong) in new[] {
+                ("f1-inverted-speech", new TilePos(14, 5), new TilePos(10, 3), new TilePos(10, 6)),
+                ("f1-inverted-speech-side", new TilePos(8, 7), new TilePos(9, 3), new TilePos(9, 6)) })
+            {
+                detector.ResetTracking();
+                LoadCrop(name);
+                var origin = HyunggaVision.ComputeExactPlayerFoot(1, here.X, here.Y);
+                var live = detector.Detect(frame, origin, here, floor, 1000);
+                Check(detector.SpeakingGhostTiles.Contains(actual) && !detector.SpeakingGhostTiles.Contains(wrong)
+                    && !live.Contains(actual), $"{name}: actual={actual}, ignored={string.Join(",", detector.SpeakingGhostTiles)}");
+                // Same body in the next frame, with the entire caption covered.
+                Cv2.Rectangle(frame, new Rect(360, 218, 450, 70), Scalar.Black, -1);
+                live = detector.Detect(frame, origin, here, floor, 1350);
+                Check(detector.SpeakingGhostTiles.Contains(actual) && !live.Contains(actual), $"{name}: lost silent speaker");
+            }
+            LoadCrop("f1-loot-hud-ahead");
+            var scan = vision.ScanPlayfield(frame, floor, 8, 6, out Point? spriteFoot);
+            Check(spriteFoot is { Y: >= 410 } && scan.Balloon == null, $"094613 발 위치와 분홍 날개 (foot={spriteFoot}, balloon={scan.Balloon})");
+            var p = new HyunggaPilot(liveOpts);
+            p.Step(MakeObs(17000, 1, 8, 7) with { LootDrops = [new(LootKind.Hobak, new(8,6), 514,378,1,430)] });
+            var early = p.Step(MakeObs(17185, 1, 8, 6) with { ObservedFoot = spriteFoot });
+            var landed = p.Step(MakeObs(17420, 1, 8, 6) with { ObservedFoot = new Point(515, 378) });
+            Check(early.Hold == null && early.Tap == null && landed.Tap == GameKey.Comma,
+                $"094613 1굴 HUD 선행 첫 틱 대기 후 착지 쉼표 (early={early.StatusNote}, landed={landed.StatusNote})");
+        }
+
+        // 2. Heal interruption between discrete Left steps must NOT mark open tile edge blocked
+        {
+            var pHeal = new HyunggaPilot(liveOpts);
+            // Advance F1 waypoint to index 10 (heading toward (21,17)/(12,17)) or start cleanly at F1 wp0->(3,12):
+            // Use (1,14)->(3,12): tap Right/Up interrupted by Digit7 HP=0.45 must reset stall evidence.
+            pHeal.Step(MakeObs(1000, 1, 2, 12));
+            var t1 = pHeal.Step(MakeObs(1350, 1, 3, 12)); // discrete tap / hold toward next wp
+            var heal = pHeal.Step(MakeObs(1550, 1, 3, 12, hp: 0.45));
+            var t2 = pHeal.Step(MakeObs(1720, 1, 3, 12, hp: 0.90));
+            var t3 = pHeal.Step(MakeObs(2040, 1, 3, 12, hp: 0.90));
+            Check(heal.Tap == GameKey.Digit7 && pHeal.StuckDetoursTriggered == 0 && (t3.Hold ?? t3.Tap) == (t2.Hold ?? t2.Tap),
+                $"회복 입력(Digit7) 끼어든 직후 정상 통로 벽 오판 금지 (detours={pHeal.StuckDetoursTriggered}, t2={t2.Hold}/{t2.Tap}, t3={t3.Hold}/{t3.Tap})");
+            Console.WriteLine("  [Dec05 회복 스톨리셋] 회복 개입 후 정상 통로 우회 오발 0회 PASS");
+        }
+
+        // 3. Unlisted static walls confirmed across Dec 5 Main/Sub recordings
+        {
+            FloorSpec f8 = RecordedSweep.GetFloor(8);
+            FloorSpec f10 = RecordedSweep.GetFloor(10);
+            Check(RecordedSweep.GetFloor(2).IsStaticBlocked(new(14, 20))
+                && RecordedSweep.GetFloor(2).IsStaticBlocked(new(19, 4))
+                && RecordedSweep.GetFloor(3).IsStaticBlocked(new(23, 16))
+                && RecordedSweep.GetFloor(4).IsStaticBlocked(new(24, 4))
+                && RecordedSweep.GetFloor(4).IsStaticBlocked(new(17, 21))
+                && RecordedSweep.GetFloor(6).IsStaticBlocked(new(3, 10))
+                && RecordedSweep.GetFloor(7).IsStaticBlocked(new(18, 15))
+                && RecordedSweep.GetFloor(7).IsStaticBlocked(new(20, 10))
+                && f8.IsStaticBlocked(new(14, 14)) && f8.IsStaticBlocked(new(15, 15))
+                && f8.IsStaticBlocked(new(16, 16)) && f8.IsStaticBlocked(new(17, 16))
+                && f8.IsStaticBlocked(new(25, 15)) && f8.IsStaticBlocked(new(24, 23)) && f8.IsStaticBlocked(new(16, 23))
+                && !f8.IsStaticBlocked(new(14, 17)) && !f8.IsStaticBlocked(new(17, 17))
+                && f10.IsStaticBlocked(new(18, 13)) && f10.IsStaticBlocked(new(18, 14)) && f10.IsStaticBlocked(new(21, 6)),
+                "Dec05 미등록 실전 벽(F8 중앙/F10 바위 등) 정적 차단 및 F8 y=17 통로 보존");
+            Console.WriteLine("  [Dec05 미등록 벽] F2/F3/F4/F6/F7/F8/F10 벽 차단 PASS");
+        }
+
+        // The weak character can be surrounded throughout a slow kill. Remove each body only on its skull frame.
+        {
+            var pilot = new HyunggaPilot(liveOpts);
+            pilot.Step(MakeObs(1000, 1, 17, 3));
+            List<TilePos> mobs = [new(18, 2), new(19, 3), new(17, 3), new(18, 4)];
+            bool stayed = true;
+            for (long t = 1350; t < 30_000; t += 250)
+            {
+                TilePos[] skulls = [];
+                if (t >= 26_350 && mobs.Count > 0 && (t - 26_350) % 750 == 0)
+                {
+                    skulls = [mobs[0]];
+                    mobs.RemoveAt(0);
+                }
+                var cmd = pilot.Step(MakeObs(t, 1, 18, 3, mobs: mobs) with { DeathSkulls = skulls });
+                if (mobs.Count != 0)
+                    stayed &= !cmd.PauseAndAlert && cmd.Hold is null && cmd.Tap is null;
+            }
+            var resumed = pilot.Step(MakeObs(30_600, 1, 18, 3, mobs: []));
+            Check(stayed && pilot.DashesTriggered == 0 && pilot.DeathSkullConfirmations == 4
+                && !resumed.PauseAndAlert && (resumed.Hold ?? resumed.Tap) is not null,
+                $"포위 사냥 유지→해골 4회→순회 (stayed={stayed}, kills={pilot.DeathSkullConfirmations}, next={resumed.StatusNote})");
+        }
+
+        return failures;
+    }
+
     public static int RunFollowUpReproductionSuite()
     {
         Console.WriteLine("\n[Follow-up Repro] 독립 재현 + hunt_20261129_133412 회귀 검증");
@@ -4448,6 +4792,18 @@ static class HyunggaStressTest
             var next = detector.Detect(frame, origin, here, floor, 1350);
             Check(detector.SpeakingGhostTiles.Contains(moved) && !next.Contains(moved) && next.Contains(ordinary),
                 "F9 silent moving speaker remembered, second eye retained");
+            // A silent flame enters the tile occupied by the speaking eye in the previous frame.
+            using var replacement = Cv2.ImDecode(File.ReadAllBytes(Path.Combine(BundledFiles.TemplateDirectory,
+                "monsters", "flame-front.png")), ImreadModes.Color);
+            frame.SetTo(Scalar.Black);
+            Paste(replacement, origin.X + (moved.X - here.X) * 54 - replacement.Width / 2,
+                origin.Y + (moved.Y - here.Y) * 54 - 29 - replacement.Height / 2);
+            var afterSwap = detector.Detect(frame, origin, here, floor, 1600);
+            Check(afterSwap.Contains(moved) && !detector.SpeakingGhostTiles.Contains(moved),
+                "발화 달걀귀신 자리에 들어온 무언 불귀신을 공격 후보로 유지");
+            frame.SetTo(Scalar.Black);
+            Paste(body, 719, 268);
+            Paste(body, 881, 268);
             detector.ResetTracking();
             var reset = detector.Detect(frame, origin, here, floor, 2000);
             Check(reset.Contains(moved) && reset.Contains(ordinary), "silent eyes after reset");

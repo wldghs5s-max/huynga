@@ -82,8 +82,10 @@ sealed class HyunggaPilot
     private GameKey? lastSteerDir;
     private int consecutiveHoldSamples;
     private (int Floor, TilePos From, GameKey Direction, long Ms)? lastRecordedMove;
+    private (int Floor, TilePos From, GameKey Dir, int FailedTicks, long FirstFailMs)? combatEdgeStall;
+    private long lastStallRecordedMoveMs = -1;
     private bool waitedForWallSample;
-    private (int Floor, TilePos Tile, long Since, int Moves, int CombatSamples, int Kills)? stationaryRecovery;
+    private (int Floor, TilePos Tile, long Since, int Moves, int MissingTargetSamples, int Kills)? stationaryRecovery;
     private long? stationaryHudMissingSince;
     private bool attemptedF8Crossing;
     private long f8CrossingWaitUntil;
@@ -192,6 +194,7 @@ sealed class HyunggaPilot
     private long activeHuntApproachStartedMs;
     private long? activeHuntMissingSinceMs;
     private bool activeHuntCardinalEngaged;
+    private bool lootArrivalCorrected;
     private bool residualClearRequired;
     private long? unreachableResidualOnlySinceMs;
     private readonly HashSet<TilePos> prevFrameDeathSkulls = [];
@@ -338,6 +341,9 @@ sealed class HyunggaPilot
         activeHuntApproachStartedMs = 0;
         activeHuntMissingSinceMs = null;
         activeHuntCardinalEngaged = false;
+        lootArrivalCorrected = false;
+        combatEdgeStall = null;
+        lastStallRecordedMoveMs = -1;
         residualClearRequired = false;
         unreachableResidualOnlySinceMs = null;
         prevFrameDeathSkulls.Clear();
@@ -397,6 +403,14 @@ sealed class HyunggaPilot
         return frame with { LootDrops = drops };
     }
 
+    public void RecordCompletedPickupStep(long elapsedMs)
+    {
+        lootPickupAttempts = 2;
+        lootTappedOnTile = true;
+        lootPickupReviewAtMs = elapsedMs + 250;
+        PickupsAttempted++;
+    }
+
     public HyunggaCommand Step(in HyunggaObservation observed)
     {
         var obs = StabilizeGroupScroll(observed);
@@ -410,6 +424,27 @@ sealed class HyunggaPilot
         else
         {
             visibleOccupants = [];
+        }
+        if (options.UseRecordedSweep && obs.HasCoord && !obs.DungeonTilesLoading && !obs.ParchmentModalOpen
+            && obs.Location.Kind == MapKind.DungeonFloor && obs.Location.Floor == currentFloor && currentFloor > 0
+            && lastRecordedMove is { } recordedMove && recordedMove.Floor == currentFloor)
+        {
+            var curHere = new TilePos(obs.CoordX, obs.CoordY);
+            if (curHere != recordedMove.From)
+                combatEdgeStall = null;
+            else if (recordedMove.Ms != lastStallRecordedMoveMs && obs.ElapsedMs - recordedMove.Ms <= 700)
+            {
+                lastStallRecordedMoveMs = recordedMove.Ms;
+                if (combatEdgeStall is { } prevStall && prevStall.Floor == currentFloor
+                    && prevStall.From == curHere && prevStall.Dir == recordedMove.Direction)
+                    combatEdgeStall = prevStall with { FailedTicks = prevStall.FailedTicks + 1 };
+                else
+                    combatEdgeStall = (currentFloor, curHere, recordedMove.Direction, 1, recordedMove.Ms);
+            }
+        }
+        else if (!options.UseRecordedSweep || obs.Location.Kind != MapKind.DungeonFloor || obs.Location.Floor != currentFloor)
+        {
+            combatEdgeStall = null;
         }
         var priorSteerFrom = lastSteerFrom;
         var priorSteerDir = lastSteerDir;
@@ -491,14 +526,20 @@ sealed class HyunggaPilot
         stationaryHudMissingSince = null;
         if ((command.Hold ?? command.Tap) is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right)
             recovery.Moves++;
-        if (activeHuntCardinalEngaged && (command.Hold is null && command.Tap is null))
-            recovery.CombatSamples++;
+        bool waitingForKill = activeHuntCardinalEngaged && command.Hold is null && command.Tap is null;
+        if (waitingForKill && activeHuntMobTile is TilePos hunted && obs.VisibleMonsters is { } visible && !visible.Contains(hunted))
+            recovery.MissingTargetSamples++;
         stationaryRecovery = recovery;
-        if ((recovery.Moves >= 12 || recovery.CombatSamples >= 24) && obs.ElapsedMs - recovery.Since >= 20_000)
+        long stationaryMs = obs.ElapsedMs - recovery.Since;
+        bool frozenMovement = !waitingForKill && recovery.Moves >= 12 && stationaryMs >= 20_000;
+        // Alert on prolonged loss of the target with no confirmed kill or coordinate change.
+        // A continuously observed live pack is allowed to fight in place.
+        bool lostFight = recovery.MissingTargetSamples >= 12 && stationaryMs >= 90_000;
+        if (frozenMovement || lostFight)
         {
             Phase = PilotPhase.Paused;
             return new(null, null, null, true,
-                $"{currentFloor}굴 ({tile.X},{tile.Y}) 20초 이상 진행 없음 (이동 판단 {recovery.Moves}회)",
+                $"{currentFloor}굴 ({tile.X},{tile.Y}) {stationaryMs / 1000}초 진행 없음 (이동 {recovery.Moves}회, 교전 표적 미검출 {recovery.MissingTargetSamples}회)",
                 "긴급정지: 같은 칸 진행 정체");
         }
         return command;
@@ -571,6 +612,9 @@ sealed class HyunggaPilot
             activeHuntMobTile = null;
             activeHuntCardinalEngaged = false;
             activeHuntMissingSinceMs = null;
+            lootArrivalCorrected = false;
+            combatEdgeStall = null;
+            lastStallRecordedMoveMs = -1;
             residualClearRequired = false;
             unreachableResidualOnlySinceMs = null;
             prevFrameDeathSkulls.Clear();
@@ -764,7 +808,15 @@ sealed class HyunggaPilot
             && lootSingleStepFromTile is TilePos from && from.ManhattanTo(here) == 1
             && now - lootSingleStepMs is >= 0 and <= 700 && obs.HpRatio >= .55;
         if (!landingPickupDue && TrySustain(obs, here) is HyunggaCommand sustain)
+        {
+            if (sustain.Hold is null)
+            {
+                combatEdgeStall = null;
+                ResetDiscreteStepAttempt();
+                lastSteerProgressMs = now;
+            }
             return sustain;
+        }
 
         // After clean F10 entry on (16,7) or (17,7), step South to Y>=8 away from (16,6) return portal before hunting.
         if (currentFloor == 10 && f10NeedsSouthClearance)
@@ -1099,6 +1151,9 @@ sealed class HyunggaPilot
         activeHuntApproachStartedMs = 0;
         activeHuntMissingSinceMs = null;
         activeHuntCardinalEngaged = false;
+        lootArrivalCorrected = false;
+        combatEdgeStall = null;
+        lastStallRecordedMoveMs = -1;
         residualClearRequired = false;
         unreachableResidualOnlySinceMs = null;
         prevFrameDeathSkulls.Clear();
@@ -1579,7 +1634,15 @@ sealed class HyunggaPilot
                 {
                     lootArrivedTile = here;
                     lootSeenAtArrival = false;
-                    prePickupDistinctAdjacentDrops.Clear();
+                    if (lootPickupAttempts == 0)
+                        prePickupDistinctAdjacentDrops.Clear();
+                    if (lastLootFrame is { } before && before.Floor == currentFloor && nowMs - before.Ms <= 550
+                        && before.Drops.Any(d => d.Kind == activeLootKind && d.Tile == here))
+                    {
+                        foreach (var d in before.Drops)
+                            if (d.Kind == activeLootKind && d.Tile.ManhattanTo(here) == 1)
+                                prePickupDistinctAdjacentDrops.Add(d.Tile);
+                    }
                     lootArrivedAtMs = nowMs;
                 }
                 if (obs.LootDrops.Any(d => d.Tile == here && d.Kind == activeLootKind))
@@ -1608,6 +1671,7 @@ sealed class HyunggaPilot
                     }
                     activeLootTarget = null;
                     lootArrivedTile = null;
+                    lootArrivalCorrected = false;
                     prePickupDistinctAdjacentDrops.Clear();
                     return new(null, null, null, false, null, stillVisible ? "줍기 후 드랍 잔존·해당 칸 유예" : "줍기 종료·수거 미확인");
                 }
@@ -1618,6 +1682,16 @@ sealed class HyunggaPilot
                     && obs.ObservedFoot is { } foot)
                 {
                     int sx = here.X - source.X, sy = here.Y - source.Y;
+                    bool fixedAxis = sx != 0
+                        ? spec.MaxX <= 24 || here.X <= 12 || here.X >= spec.MaxX - 12
+                        : spec.MaxY <= 14 || here.Y <= 7 || here.Y >= spec.MaxY - 7;
+                    if (fixedAxis && !obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile == here))
+                    {
+                        var center = HyunggaVision.ComputeExactPlayerFoot(currentFloor, here.X, here.Y);
+                        int remaining = (center.X - foot.X) * sx + (center.Y - foot.Y) * sy;
+                        if (remaining is >= 27 and <= 78)
+                            return new(null, null, null, false, null, $"{currentFloor}굴 줍기 발 위치 확인 {here}");
+                    }
                     foreach (var drop in obs.LootDrops)
                     {
                         if (drop.Tile != here || drop.Kind != activeLootKind) continue;
@@ -1666,6 +1740,7 @@ sealed class HyunggaPilot
                         distantApproachRetries[effortKey] = nowMs;
                     OnLootAttemptAbandoned(nowMs);
                     activeLootTarget = null;
+                    lootArrivalCorrected = false;
                 }
                 else
                 {
@@ -1691,7 +1766,14 @@ sealed class HyunggaPilot
                         lootSingleStepMs = nowMs;
                         bool pickupWithStep = lootPickupAttempts == 0 && StepTile(here, lm) == targetTile;
                         if (pickupWithStep)
+                        {
+                            prePickupDistinctAdjacentDrops.Clear();
+                            if (obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile == targetTile))
+                                foreach (var other in obs.LootDrops)
+                                    if (other.Kind == activeLootKind && other.Tile.ManhattanTo(targetTile) == 1)
+                                        prePickupDistinctAdjacentDrops.Add(other.Tile);
                             lootPickupAttempts++;
+                        }
                         return new HyunggaCommand(null, lm, null, false, null, $"{currentFloor}굴 {lootObj?.Kind ?? LootKind.Hobak} 1칸 접근({lm}) {here}->{targetTile}",
                             TapDurationMs: 60, PickupWithStep: pickupWithStep, TrackStepAttempt: true);
                     }
@@ -1701,6 +1783,7 @@ sealed class HyunggaPilot
                     BlacklistLoot(currentFloor, targetTile, nowMs + 3500, countFailure: false);
                     OnLootAttemptAbandoned(nowMs);
                     activeLootTarget = null;
+                    lootArrivalCorrected = false;
                 }
             }
         }
@@ -1872,6 +1955,8 @@ sealed class HyunggaPilot
             return new(null, null, null, false, null, $"{status} 경로 재탐색");
         }
 
+        bool nearF9Portal = currentFloor == 9 && waypointIndex >= spec.ExitApproachIndex && here.X >= 18 && here.Y <= 7;
+        bool nearF10Entrance = currentFloor == 10 && (here.Y <= 8 || (here.X is 16 or 17 && here.Y <= 13 && dir == GameKey.Up));
         if (!exit && StepTile(here, dir) == checkpoint)
         {
             if (lastCmdHold is not null && !ApproachingInDirection(here, dir))
@@ -1891,8 +1976,6 @@ sealed class HyunggaPilot
         ResetDiscreteStepAttempt();
 
         GameKey? dashTap = null;
-        bool nearF9Portal = currentFloor == 9 && waypointIndex >= spec.ExitApproachIndex && here.X >= 18 && here.Y <= 7;
-        bool nearF10Entrance = currentFloor == 10 && (here.Y <= 8 || (here.X is 16 or 17 && here.Y <= 13 && dir == GameKey.Up));
         if (!exit
             && !nearF9Portal
             && !nearF10Entrance
@@ -1992,14 +2075,9 @@ sealed class HyunggaPilot
                     command = new(null, null, null, false, null, $"{currentFloor}굴 교전 표적 위치 확인 {here}->{target}");
                     return true;
                 }
-                if (!activeHuntCardinalEngaged)
-                    activeHuntApproachStartedMs = now;
                 activeHuntCardinalEngaged = true;
-                if (now - activeHuntApproachStartedMs < 4_500)
-                {
-                    command = WaitForRecordedKill(here, target, now);
-                    return true;
-                }
+                command = WaitForRecordedKill(here, target, now);
+                return true;
             }
             else if (now - activeHuntApproachStartedMs < 3_500
                 && FindCardinalAttackTile(here, target, spec, now, 6, visible, out _) is TilePos attackTile
@@ -2063,17 +2141,33 @@ sealed class HyunggaPilot
     {
         if (FindNextStep(here, attackTile, spec, nowMs) is GameKey dir)
         {
-            bool finalStep = StepTile(here, dir) == attackTile;
-            if (finalStep && !discreteAttemptLastHeld && discreteAttemptTile == here && discreteAttemptDir == dir
-                && nowMs - discreteAttemptLastTapMs < 280)
-                return new(null, null, null, false, null, $"{note} 좌표 확인");
-            // Changing the distance to the attack tile can alternate taps and holds
-            // along the same edge. Keep their combined evidence of failed movement.
-            bool detour = (discreteAttemptMixedInput ? nowMs - discreteAttemptSinceMs >= 1_150 : finalStep)
-                && ShouldDetourBlockedDiscreteStep(here, dir, adjacent, nowMs);
-            if (finalStep && !detour)
+            if (combatEdgeStall is { } edgeStall && edgeStall.Floor == currentFloor
+                && edgeStall.From == here && edgeStall.Dir == dir
+                && edgeStall.FailedTicks >= 3 && nowMs - edgeStall.FirstFailMs >= 850
+                && !IsEdgeBlocked(here, dir, nowMs))
             {
-                return new(null, dir, null, false, null, note, TapDurationMs: 85, TrackStepAttempt: true);
+                bool mobOnDest = visibleOccupants.Contains(StepTile(here, dir));
+                int strikes = blockedEdgeStrikes.GetValueOrDefault((here, dir)) + 1;
+                blockedEdgeStrikes[(here, dir)] = strikes;
+                blockedEdgesUntilMs[(here, dir)] = nowMs + (mobOnDest ? 2500 : 8000);
+                StuckDetoursTriggered++;
+                combatEdgeStall = null;
+                ResetDiscreteStepAttempt();
+            }
+            else
+            {
+                bool finalStep = StepTile(here, dir) == attackTile;
+                if (finalStep && !discreteAttemptLastHeld && discreteAttemptTile == here && discreteAttemptDir == dir
+                    && nowMs - discreteAttemptLastTapMs < 280)
+                    return new(null, null, null, false, null, $"{note} 좌표 확인");
+                // Changing the distance to the attack tile can alternate taps and holds
+                // along the same edge. Keep their combined evidence of failed movement.
+                bool detour = (discreteAttemptMixedInput ? nowMs - discreteAttemptSinceMs >= 1_150 : finalStep)
+                    && ShouldDetourBlockedDiscreteStep(here, dir, adjacent, nowMs);
+                if (finalStep && !detour)
+                {
+                    return new(null, dir, null, false, null, note, TapDurationMs: 85, TrackStepAttempt: true);
+                }
             }
         }
         // A combat target is optional. If the only route repeats a confirmed obstruction,
@@ -2550,6 +2644,9 @@ sealed class HyunggaPilot
             activeHuntMobTile = null;
             activeHuntCardinalEngaged = false;
             activeHuntMissingSinceMs = null;
+            lootArrivalCorrected = false;
+            combatEdgeStall = null;
+            lastStallRecordedMoveMs = -1;
             return false;
         }
 
@@ -2561,6 +2658,9 @@ sealed class HyunggaPilot
             activeHuntMobTile = null;
             activeHuntCardinalEngaged = false;
             activeHuntMissingSinceMs = null;
+            lootArrivalCorrected = false;
+            combatEdgeStall = null;
+            lastStallRecordedMoveMs = -1;
             return false;
         }
 
@@ -2708,13 +2808,18 @@ sealed class HyunggaPilot
     private static bool IsF10DoorwayTile(int floor, TilePos tile) =>
         floor == 10 && tile.X is 16 or 17 && tile.Y is 6 or 7;
 
-    private bool IsExhaustedDrop(TilePos tile, LootKind kind, TilePos? stepDelta = null, IReadOnlyList<DetectedLoot>? visible = null)
+    private bool IsExhaustedDrop(TilePos tile, LootKind kind, TilePos? here = null, TilePos? stepDelta = null, IReadOnlyList<DetectedLoot>? visible = null)
     {
         foreach (var ex in slideReviews)
         {
             if (ex.Kind != kind || ex.Other.Contains(tile))
                 continue;
-            if (ex.Tile == tile || ex.ShiftedTile == tile)
+            if (ex.Tile == tile)
+                return true;
+            // Never suppress a real visible drop underfoot on an adjacent tile when the prior arrival saw nothing.
+            if (!ex.SeenAtArrival && here == tile)
+                continue;
+            if (ex.ShiftedTile == tile)
                 return true;
             if (stepDelta is TilePos delta && ex.Tile.ManhattanTo(tile) == 1
                 && visible?.Any(d => d.Tile == ex.Tile && d.Kind == kind) != true)
@@ -2748,25 +2853,36 @@ sealed class HyunggaPilot
             }
         }
 
-        // Scrolling may finish on the axis perpendicular to the final step. If
-        // both the previous and landing frames show the same adjacent drop there,
-        // reserve the second comma for that tile instead of spending it in the air.
-        if (activeLootTarget == here && lootPickupAttempts == 1 && !lootTappedOnTile
+        // Scrolling/projection may leave the real drop on an adjacent tile (perpendicular or forward)
+        // upon arrival while the targeted tile itself is empty. Correct once before spending Comma in empty air.
+        if (activeLootTarget == here && !lootArrivalCorrected && lootPickupAttempts == 1 && !lootTappedOnTile && !lootSeenAtArrival
             && lootSingleStepFromTile is TilePos source && source.ManhattanTo(here) == 1
             && nowMs - lootSingleStepMs is >= 0 and <= 700 && obs.ObservedFoot is { } foot
             && lastLootFrame is { } previous && previous.Floor == currentFloor && nowMs - previous.Ms is > 0 and <= 550
-            && !obs.LootDrops.Any(d => d.Tile == here && d.Kind == activeLootKind)
-            && !previous.Drops.Any(d => d.Tile == here && d.Kind == activeLootKind))
+            && !obs.LootDrops.Any(d => d.Tile == here && d.Kind == activeLootKind))
         {
+            int sx = here.X - source.X, sy = here.Y - source.Y;
             DetectedLoot? correction = null;
             foreach (var drop in obs.LootDrops)
             {
+                if (drop.Tile == source || drop.Kind != activeLootKind)
+                    continue;
                 int dx = drop.Tile.X - here.X, dy = drop.Tile.Y - here.Y;
-                if (drop.Kind != activeLootKind || Math.Abs(dx) + Math.Abs(dy) != 1
-                    || dx * (here.X - source.X) + dy * (here.Y - source.Y) != 0
-                    || (drop.PixelX - foot.X) * dx + (drop.PixelY - foot.Y) * dy is < 32 or > 78
-                    || !previous.Drops.Any(d => d.Kind == drop.Kind && d.Tile == drop.Tile)
-                    || IsBlacklisted(currentFloor, drop.Tile, nowMs) || IsExhaustedDrop(drop.Tile, drop.Kind)
+                if (Math.Abs(dx) + Math.Abs(dy) != 1)
+                    continue;
+                bool isPerpendicular = dx * sx + dy * sy == 0;
+                bool isForward = dx == sx && dy == sy;
+                if (!isPerpendicular && !isForward)
+                    continue;
+                bool seenInPrev = previous.Drops.Any(d => d.Kind == drop.Kind
+                    && (d.Tile == drop.Tile || (isForward && d.Tile == here)));
+                int along = (drop.PixelX - foot.X) * dx + (drop.PixelY - foot.Y) * dy;
+                int perp = Math.Abs((drop.PixelX - foot.X) * dy - (drop.PixelY - foot.Y) * dx);
+                bool bothSeen = previous.Drops.Any(d => d.Kind == activeLootKind && d.Tile == here)
+                    && previous.Drops.Any(d => d.Kind == activeLootKind && d.Tile == drop.Tile);
+                if (!seenInPrev || bothSeen || prePickupDistinctAdjacentDrops.Contains(drop.Tile)
+                    || along is < 28 or > 84 || perp > 28
+                    || IsBlacklisted(currentFloor, drop.Tile, nowMs) || IsExhaustedDrop(drop.Tile, drop.Kind, here)
                     || FindPathLengthBfs(here, drop.Tile, spec, nowMs, 1) != 1)
                     continue;
                 if (correction.HasValue) { correction = null; break; }
@@ -2774,6 +2890,8 @@ sealed class HyunggaPilot
             }
             if (correction is DetectedLoot corrected)
             {
+                prePickupDistinctAdjacentDrops.Clear();
+                lootArrivalCorrected = true;
                 activeLootTarget = corrected.Tile;
                 activeLootBestDist = 1;
                 lootArrivedTile = null;
@@ -2848,7 +2966,7 @@ sealed class HyunggaPilot
         foreach (DetectedLoot drop in obs.LootDrops)
         {
             if (IsBlacklisted(currentFloor, drop.Tile, obs.ElapsedMs)
-                || IsExhaustedDrop(drop.Tile, drop.Kind, movedThisTick ? stepVec : null, obs.LootDrops)
+                || IsExhaustedDrop(drop.Tile, drop.Kind, here, movedThisTick ? stepVec : null, obs.LootDrops)
                 || IsF10DoorwayTile(currentFloor, drop.Tile)
                 || drop.Tile == spec.AvoidPortal || drop.Tile == spec.ExitPortal
                 || spec.IsStaticBlocked(drop.Tile))
@@ -2970,10 +3088,18 @@ sealed class HyunggaPilot
             if (playerMoved && !existingSeen && !spec.IsStaticBlocked(existing))
             {
                 var expectedShifted = new TilePos(existing.X + stepDx, existing.Y + stepDy);
+                int sdx = Math.Sign(stepDx), sdy = Math.Sign(stepDy);
                 bool scrollShifted = obs.LootDrops.Any(d =>
-                    d.Kind == activeLootKind
-                    && (d.Tile == expectedShifted
-                        || (Math.Abs(stepDx) + Math.Abs(stepDy) <= 2 && d.Tile.ManhattanTo(existing) == 1)));
+                {
+                    if (d.Kind != activeLootKind) return false;
+                    if (lastLootFrame is { } prevF && prevF.Floor == currentFloor
+                        && prevF.Drops.Any(p => p.Kind == d.Kind && p.Tile == d.Tile))
+                        return false;
+                    if (d.Tile == expectedShifted) return true;
+                    int gx = d.Tile.X - existing.X, gy = d.Tile.Y - existing.Y;
+                    return Math.Abs(gx) + Math.Abs(gy) == 1
+                        && ((gx != 0 && gx == sdx && gy == 0) || (gy != 0 && gy == sdy && gx == 0));
+                });
                 if (scrollShifted)
                 {
                     lootLastSeenMs = obs.ElapsedMs;
@@ -2985,6 +3111,7 @@ sealed class HyunggaPilot
             }
 
             if (!existingSeen && here.ManhattanTo(existing) <= 2
+                && existing.ManhattanTo(best.Value.Tile) != 1
                 && obs.ElapsedMs - lootLastSeenMs <= 700
                 && lootEffortMs.GetValueOrDefault((currentFloor, existing)) < 5000
                 && (lootChaseWallStartMs == 0 || obs.ElapsedMs - lootChaseWallStartMs < 8500))
@@ -2999,9 +3126,9 @@ sealed class HyunggaPilot
                 bool trulyStationary = !playerMoved && lastCmdHold is null && obs.ElapsedMs - lastMoveCmdMs >= 160;
                 int ox = best.Value.Tile.X - existing.X;
                 int oy = best.Value.Tile.Y - existing.Y;
-                bool orthogonalSettledShift = !existingSeen && !lootTappedOnTile && lootPickupAttempts == 0
+                bool nonScrollShift = !existingSeen && !lootTappedOnTile && lootPickupAttempts == 0
                     && next.Kind == activeLootKind
-                    && ((ox != 0 && stepDx == 0) || (oy != 0 && stepDy == 0));
+                    && ((ox != 0 && ox != Math.Sign(stepDx)) || (oy != 0 && oy != Math.Sign(stepDy)));
                 if (existingBlocked && !spec.IsStaticBlocked(best.Value.Tile))
                 {
                     if (next.Kind != activeLootKind)
@@ -3016,7 +3143,7 @@ sealed class HyunggaPilot
                     matched = best;
                     return true;
                 }
-                if (trulyStationary || orthogonalSettledShift)
+                if (trulyStationary || nonScrollShift)
                 {
                     lootShiftStreak = lootShiftCandidate == best.Value.Tile ? lootShiftStreak + 1 : 1;
                     lootShiftCandidate = best.Value.Tile;
@@ -3042,7 +3169,7 @@ sealed class HyunggaPilot
                 }
             }
 
-            if (existing.ManhattanTo(best.Value.Tile) <= 1 && here.ManhattanTo(existing) <= 3)
+            if (existing.ManhattanTo(best.Value.Tile) <= 1 && (here.ManhattanTo(existing) <= 3 || lootShiftStreak > 0))
             {
                 matched = new DetectedLoot(activeLootKind, existing, best.Value.PixelX, best.Value.PixelY, here.ManhattanTo(existing), best.Value.Area);
                 return true;
@@ -3063,6 +3190,7 @@ sealed class HyunggaPilot
             if (lootSessionStartedMs == 0) lootSessionStartedMs = obs.ElapsedMs;
             lootPickupAttempts = 0;
             lootTappedOnTile = false;
+            lootArrivalCorrected = false;
             prePickupDistinctAdjacentDrops.Clear();
         }
         return true;
