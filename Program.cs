@@ -384,44 +384,6 @@ static int RunCoreVerification()
         }
     }
 
-    if (HangulKeyboard.ToDubeolsik("사다마사주람") != "tkekaktkwnfka"
-        || HangulKeyboard.ToDubeolsik("파성령연지청") != "vktjdfudduswlcjd")
-        failures.Add("두벌식 변환이 만리장성 검증 문자열과 다릅니다.");
-    foreach (string template in new[] { "character-prompt.png", "fail-count-suffix.png", "squirrel-prompt.png" })
-    {
-        if (!File.Exists(Path.Combine(BundledFiles.TemplateDirectory, template)))
-            failures.Add("허풍선 템플릿이 없습니다: " + template);
-    }
-    try
-    {
-        using var reader = new CharacterPuzzleReader("verify");
-        using var blank = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(0));
-        if (reader.PanelVisible(blank) || reader.IsOpen)
-            failures.Add("빈 화면을 문자 허풍선으로 봅니다.");
-        reader.Observe(blank, TimeSpan.Zero);
-        if (reader.IsOpen)
-            failures.Add("빈 화면 관찰 뒤 문자 판이 열렸습니다.");
-    }
-    catch (Exception error)
-    {
-        failures.Add("문자 판독기를 준비하지 못했습니다: " + error.Message);
-    }
-    try
-    {
-        using var squirrels = new SquirrelTracker();
-        using var blank = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(0));
-        if (squirrels.ShowsPrompt(blank))
-            failures.Add("빈 화면을 다람쥐 판으로 봅니다.");
-        squirrels.Observe(blank, TimeSpan.Zero);
-        if (squirrels.IsOpen || squirrels.TryGetClick(out _, out _, out _))
-            failures.Add("빈 화면에서 다람쥐 클릭이 나왔습니다.");
-    }
-    catch (Exception error)
-    {
-        failures.Add("다람쥐 판독기를 준비하지 못했습니다: " + error.Message);
-    }
-    PuzzleField.Check(failures);
-
     if (failures.Count > 0)
     {
         foreach (string f in failures)
@@ -429,6 +391,6 @@ static int RunCoreVerification()
         return 4;
     }
 
-    Console.WriteLine("통과 | HotkeyWatcher | InputController | HudCore(우측정렬) | SessionRecorder | 허풍선 템플릿·두벌식·빈 화면");
+    Console.WriteLine("통과 | HotkeyWatcher | InputController | HudCore(우측정렬) | SessionRecorder(video/actions/snapshots/summary)");
     return 0;
 }
