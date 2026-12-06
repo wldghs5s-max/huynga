@@ -9,7 +9,7 @@ const string Usage =
     "옵션:\n" +
     "  --hunt                  실시간 흉가 솔로 사냥 시작 (Windows 기본값, F11: 시작/일시정지, END: 종료)\n" +
     "  --dry-run               --hunt 와 함께 사용 시 실제 키/마우스를 누르지 않고 판단 로그만 출력\n" +
-    "  --no-telemetry          --hunt 자동 영상·추적 로그·스냅샷 누적 저장 비활성화\n" +
+    "  --telemetry             --hunt 진단용 영상·추적·스냅샷 저장 (기본 꺼짐)\n" +
     "  --mp-threshold <0.1~0.8> 마력 회복(1+7x5) 기준 비율 (기본 0.30)\n" +
     "  --pickup-key <comma|rctrl> 아이템 줍기 키 (기본 comma)\n" +
     "  --record                화면+키/클릭 동시 녹화기 실행\n" +
@@ -25,7 +25,7 @@ bool noArgs = args.Length == 0;
 bool hunt = noArgs && OperatingSystem.IsWindows();
 bool record = false;
 bool dryRun = false;
-bool enableTelemetry = true;
+bool enableTelemetry = false;
 bool verifyCore = false;
 bool testAlert = false;
 bool stressTest = false;
@@ -57,9 +57,9 @@ for (int i = 0; i < args.Length; i++)
         dryRun = true;
         continue;
     }
-    if (arg == "--no-telemetry")
+    if (arg is "--telemetry" or "--no-telemetry")
     {
-        enableTelemetry = false;
+        enableTelemetry = arg == "--telemetry";
         continue;
     }
     if (arg == "--mp-threshold" && i + 1 < args.Length

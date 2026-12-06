@@ -25,6 +25,7 @@
     <PackageReference Include="OpenCvSharp5" Version="5.1.0.20261115" />
     <PackageReference Include="OpenCvSharp5.runtime.win" Version="5.1.0.20261115" />
     <EmbeddedResource Include="Verification/fixtures/*.png" LogicalName="fixtures/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Verification/fixtures/f3-loot-deadlock.jsonl" LogicalName="fixtures/f3-loot-deadlock.jsonl" />
     <EmbeddedResource Include="Verification/fixtures/slide-landing.jsonl" LogicalName="fixtures/slide-landing.jsonl" />
     <EmbeddedResource Include="Templates/**/*.png">
       <LogicalName>templates/%(RecursiveDir)%(Filename)%(Extension)</LogicalName>

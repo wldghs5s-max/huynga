@@ -8,7 +8,7 @@ sealed record HuntRunnerOptions
     public bool DryRun { get; init; }
     public double MpThreshold { get; init; } = 0.30;
     public GameKey PickupKey { get; init; } = GameKey.Comma;
-    public bool EnableTelemetry { get; init; } = true;
+    public bool EnableTelemetry { get; init; }
 }
 
 static class HyunggaRunner
@@ -94,7 +94,7 @@ static class HyunggaRunner
         using var hyunggaHud = new HyunggaHud();
         using var vision = new HyunggaVision();
         using var monsters = new VisibleMonsterDetector();
-        using var clipRecorder = new ModalClipRecorder(RunFiles.Clips);
+        using var clipRecorder = options.EnableTelemetry ? new ModalClipRecorder(RunFiles.Clips) : null;
         var pilot = new HyunggaPilot(new HyunggaPilotOptions
         {
             MpThreshold = options.MpThreshold,
@@ -244,7 +244,7 @@ static class HyunggaRunner
                 }
 
                 Mat norm = WindowLocator.Normalize1080p(raw, frame);
-                clipRecorder.PushFrame(norm, nowMs);
+                clipRecorder?.PushFrame(norm, nowMs);
 
                 bool hasCoord = hud.TryReadCoordinate(norm, out int cx, out int cy);
                 hud.ReadVitalRatios(norm, out double hp, out double mp);
@@ -334,8 +334,8 @@ static class HyunggaRunner
                         onAlertCaptured: (r, snap) =>
                         {
                             telemetry?.RecordTick(norm, huntMs, obs, cmd, pilot, firstTelemetryTick, snap, overlayKind.ToString());
-                            clipRecorder.TriggerSave(r);
-                            clipRecorder.FlushPending();
+                            clipRecorder?.TriggerSave(r);
+                            clipRecorder?.FlushPending();
                         });
                     continue;
                 }
@@ -354,8 +354,13 @@ static class HyunggaRunner
                 bool applied = input.ApplyMove(cmd.Hold, cmd.Tap, cmd.Click, cmd.TapDurationMs,
                     accompanyingTap: cmd.PickupWithStep ? options.PickupKey : null,
                     interrupted: () => hotkeyWatcher.HasPending || cts.IsCancellationRequested);
-                if (applied && cmd.PickupWithStep)
-                    pilot.RecordCompletedPickupStep(huntClock?.ElapsedMilliseconds ?? huntMs);
+                if (cmd.PickupWithStep)
+                {
+                    long sentMs = huntClock?.ElapsedMilliseconds ?? huntMs;
+                    pilot.RecordPickupStepSendResult(sentMs, applied);
+                    if (!applied)
+                        log.Write($"[이동과 동시 줍기 미송신] 세션 {sentMs}ms | {mapLoc} ({cx},{cy})");
+                }
                 if (applied && (cmd.PickupWithStep || cmd.Tap == options.PickupKey))
                 {
                     string action = cmd.PickupWithStep ? "이동과 동시 줍기" : "발밑 줍기";

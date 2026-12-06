@@ -16,3 +16,5 @@ dotnet build .\HyunggaHunt.csproj -c Release
 - `--hunt --dry-run`으로 키를 보내지 않고 판단 로그를 확인할 수 있습니다.
 - `--audit entry`, `--audit followup`, `--audit farm`으로 오프라인 검증을 실행할 수 있습니다. 녹화 영상 검증에는 `--stress-test <세션 폴더>`를 사용합니다.
 - 개인 녹화와 분석 자료는 로컬에 보관합니다. 선택 검사에 쓸 추가 참조 이미지는 `Verification\fixtures\local` 또는 환경 변수 `HYUNGGA_REFERENCE_DIR`에 지정한 폴더에 둡니다.
+
+일반 실행은 텍스트 로그와 경보 스크린샷만 저장합니다. 사냥 영상과 상세 진단 기록이 필요하면 `--hunt --telemetry`, 수동 시연 녹화에는 `--record`를 사용하세요.

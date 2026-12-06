@@ -34,7 +34,8 @@ sealed record HuntTraceEntry(
     [property: JsonPropertyName("alertFile")] string? AlertFile = null,
     [property: JsonPropertyName("footX")] int? FootX = null,
     [property: JsonPropertyName("footY")] int? FootY = null,
-    [property: JsonPropertyName("previousSpeakerTiles")] IReadOnlyCollection<TilePos>? PreviousSpeakerTiles = null);
+    [property: JsonPropertyName("previousSpeakerTiles")] IReadOnlyCollection<TilePos>? PreviousSpeakerTiles = null,
+    [property: JsonPropertyName("lootDiag")] LootDiagnostic? LootDiag = null);
 
 sealed class HuntTelemetryRecorder : IDisposable
 {
@@ -43,6 +44,7 @@ sealed class HuntTelemetryRecorder : IDisposable
     private const long TraceIntervalMs = 250;
     private const long FarmScoreWindowMs = 420_000;
     private const int MaxSnapshots = 160;
+    private const int MaxExceptionSnapshots = 12;
     private const int MaxKeepHuntDirs = 8;
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -50,7 +52,7 @@ sealed class HuntTelemetryRecorder : IDisposable
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
 
-    private sealed record MediaJob(Mat Frame1080p, bool WriteVideo, string? SnapshotPath);
+    private sealed record MediaJob(Mat Frame1080p, bool WriteVideo, string? SnapshotPath, long ElapsedMs);
 
     private sealed class FloorStat
     {
@@ -71,12 +73,15 @@ sealed class HuntTelemetryRecorder : IDisposable
     private long lastTraceMs = -TraceIntervalMs;
     private long lastTickMs;
     private int lastFloor = -1;
+    private int lastTrackedWaypoint = -1;
+    private long sameWaypointSinceMs;
     private PilotPhase lastPhase = PilotPhase.Paused;
     private bool lastModal;
     private int prevDetours;
     private int prevBlacklists;
     private int prevEarlyExits;
     private int snapshotCount;
+    private int exceptionSnapshotCount;
     private int writtenVideoFrames;
     private int coordMissCount;
     private int completedLoops;
@@ -188,21 +193,42 @@ sealed class HuntTelemetryRecorder : IDisposable
         if (cmd.PauseAndAlert && !string.IsNullOrWhiteSpace(cmd.AlertReason))
             lastAlertReason = cmd.AlertReason;
 
+        if (floor <= 0 || floor != lastFloor || pilot.CurrentWaypointIndex != lastTrackedWaypoint)
+        {
+            lastTrackedWaypoint = pilot.CurrentWaypointIndex;
+            sameWaypointSinceMs = elapsedMs;
+        }
+        bool repeatedLootAnom = pilot.LastLootDiagnostic is { } lootDiag
+            && (lootDiag.CumulativeAttempts >= 3 || lootDiag.EdgeFailures >= 2 || !string.IsNullOrEmpty(lootDiag.DeferralReason));
+        bool prolongedWaypointStall = floor > 0 && elapsedMs - sameWaypointSinceMs >= 25_000;
+
         string? snapTag = ChooseSnapshotTag(obs, cmd, floor, isFirstTick, detoursDelta, blacklistsDelta, earlyDelta);
         bool alertDue = snapTag == "alert";
         bool scoreDue = elapsedMs >= FarmScoreWindowMs && farmScoreSnapshot is null
             && snapTag is not ("start" or "alert");
         if (scoreDue)
             snapTag = "score_7min";
+        bool exceptionDue = snapshotCount >= MaxSnapshots
+            && !alertDue && !scoreDue
+            && exceptionSnapshotCount < MaxExceptionSnapshots
+            && (repeatedLootAnom || prolongedWaypointStall);
+        if (snapTag is null && exceptionDue)
+            snapTag = "repeat_anom";
+        else if (exceptionDue)
+            snapTag = "repeat_" + snapTag;
+
         string? snapRel = null;
         string? snapFull = null;
-        if (snapTag is not null && (snapshotCount < MaxSnapshots || scoreDue || alertDue))
+        if (snapTag is not null && (snapshotCount < MaxSnapshots || scoreDue || alertDue || exceptionDue))
         {
-            long cooldownMs = snapTag is "start" or "alert" or "floor" or "score_7min" ? 0 : (snapTag == "coord_miss" ? 3000 : 1200);
-            if (cooldownMs == 0 || !lastSnapByTag.TryGetValue(snapTag, out long prevSnapMs) || elapsedMs - prevSnapMs >= cooldownMs)
+            string rateTag = exceptionDue ? "repeat_anom" : snapTag;
+            long cooldownMs = exceptionDue ? 8000 : (snapTag is "start" or "alert" or "floor" or "score_7min" ? 0 : (snapTag == "coord_miss" ? 3000 : 1200));
+            if (cooldownMs == 0 || !lastSnapByTag.TryGetValue(rateTag, out long prevSnapMs) || elapsedMs - prevSnapMs >= cooldownMs)
             {
-                lastSnapByTag[snapTag] = elapsedMs;
+                lastSnapByTag[rateTag] = elapsedMs;
                 snapshotCount++;
+                if (exceptionDue)
+                    exceptionSnapshotCount++;
                 string fileName = $"{snapshotCount:0000}_{elapsedMs}ms_{snapTag}.png";
                 snapRel = $"snapshots/{fileName}";
                 snapFull = Path.Combine(snapshotsDir, fileName);
@@ -216,7 +242,7 @@ sealed class HuntTelemetryRecorder : IDisposable
         bool queued = false;
         if ((writeVideo || snapFull is not null) && !frame1080p.Empty() && frame1080p.Width == 1920 && frame1080p.Height == 1080)
         {
-            var job = new MediaJob(frame1080p.Clone(), writeVideo, snapFull);
+            var job = new MediaJob(frame1080p.Clone(), writeVideo, snapFull, elapsedMs);
             queued = queue.TryAdd(job);
             if (!queued)
                 job.Frame1080p.Dispose();
@@ -226,6 +252,8 @@ sealed class HuntTelemetryRecorder : IDisposable
         else if (!queued && snapRel is not null)
         {
             snapshotCount--;
+            if (exceptionDue)
+                exceptionSnapshotCount--;
             snapRel = null;
         }
         if (cmd.PauseAndAlert && snapRel is null && !string.IsNullOrWhiteSpace(alertFilePath))
@@ -238,12 +266,13 @@ sealed class HuntTelemetryRecorder : IDisposable
             || cmd.Tap is not null
             || cmd.Click is not null
             || cmd.PauseAndAlert
+            || pilot.LastLootDiagnostic is not null
             || detoursDelta > 0
             || blacklistsDelta > 0
             || earlyDelta > 0
             || snapRel is not null;
 
-        if (notableEvent || elapsedMs - lastTraceMs >= TraceIntervalMs)
+        if (notableEvent || (writeVideo && queued) || elapsedMs - lastTraceMs >= TraceIntervalMs)
         {
             lastTraceMs = elapsedMs;
             var entry = new HuntTraceEntry(
@@ -271,7 +300,8 @@ sealed class HuntTelemetryRecorder : IDisposable
                 cmd.PauseAndAlert ? (alertKind ?? (obs.OverlayKind != OverlayAlertKind.None ? obs.OverlayKind.ToString() : null)) : null,
                 cmd.PauseAndAlert && !string.IsNullOrWhiteSpace(alertFilePath) ? alertFilePath : null,
                 obs.ObservedFoot?.X, obs.ObservedFoot?.Y,
-                obs.PreviousSpeakerTiles is { Count: > 0 } previous ? previous : null);
+                obs.PreviousSpeakerTiles is { Count: > 0 } previous ? previous : null,
+                pilot.LastLootDiagnostic);
             traceWriter.WriteLine(JsonSerializer.Serialize(entry, JsonOpts));
         }
 
@@ -313,6 +343,7 @@ sealed class HuntTelemetryRecorder : IDisposable
         using var resized = new Mat();
         using var videoWriter = new VideoWriter(Path.Combine(SessionDir, "video.avi"), FourCC.MJPG, VideoFps, new Size(960, 540));
 
+        using var frameTimes = OpenFrameTimes();
         foreach (MediaJob job in queue.GetConsumingEnumerable())
         {
             try
@@ -324,7 +355,8 @@ sealed class HuntTelemetryRecorder : IDisposable
                 {
                     Cv2.Resize(job.Frame1080p, resized, new Size(960, 540));
                     videoWriter.Write(resized);
-                    writtenVideoFrames++;
+                    int frameIndex = writtenVideoFrames++;
+                    frameTimes?.WriteLine(FormattableString.Invariant($"{frameIndex},{job.ElapsedMs}"));
                 }
             }
             catch
@@ -337,6 +369,25 @@ sealed class HuntTelemetryRecorder : IDisposable
         }
 
         videoWriter.Release();
+    }
+
+    private StreamWriter? OpenFrameTimes()
+    {
+        try
+        {
+            return new StreamWriter(Path.Combine(SessionDir, "video-frame-times.csv"))
+            {
+                AutoFlush = true
+            };
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private void WriteSummary()

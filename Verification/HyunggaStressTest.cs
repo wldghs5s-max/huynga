@@ -939,11 +939,12 @@ static class HyunggaStressTest
 
             int safetyTicks = 0;
             const int maxTicks = 55000;
+            HyunggaCommand cmd = default;
             while (pilot.CompletedLoops < 2 && safetyTicks < maxTicks)
             {
                 safetyTicks++;
                 HyunggaObservation obs = sim.Observe();
-                HyunggaCommand cmd = pilot.Step(obs);
+                cmd = pilot.Step(obs);
                 if (cmd.PauseAndAlert)
                 {
                     Console.WriteLine($"  실패 [Seed {seed}]: 예기치 않은 PauseAndAlert ({cmd.AlertReason})");
@@ -974,7 +975,7 @@ static class HyunggaStressTest
 
             if (pilot.CompletedLoops < 2)
             {
-                Console.WriteLine($"  실패 [Seed {seed}]: 2회전 완주 실패 (loops={pilot.CompletedLoops}, phase={pilot.Phase}, floor={sim.Floor}, pos=({sim.X},{sim.Y}))");
+                Console.WriteLine($"  실패 [Seed {seed}]: 2회전 완주 실패 (loops={pilot.CompletedLoops}, phase={pilot.Phase}, floor={sim.Floor}, pos=({sim.X},{sim.Y}), ticks={safetyTicks}, ms={sim.ElapsedMs}, hold={cmd.Hold}, tap={cmd.Tap}, note={cmd.StatusNote})");
                 failures++;
             }
 
@@ -5067,7 +5068,12 @@ static class HyunggaStressTest
                 : [];
             string summaryText = File.Exists(summaryPath) ? File.ReadAllText(summaryPath) : "";
 
-            if (!File.Exists(videoPath) || new FileInfo(videoPath).Length == 0
+            string frameTimesPath = Path.Combine(telDir, "video-frame-times.csv");
+            string[] expectedFrameTimes = Enumerable.Range(0, 6)
+                .Select(i => FormattableString.Invariant($"{i},{i * 250}")).Append("6,420000").ToArray();
+            bool frameTimesMatch = File.Exists(frameTimesPath)
+                && File.ReadAllLines(frameTimesPath).SequenceEqual(expectedFrameTimes);
+            if (!frameTimesMatch || !File.Exists(videoPath) || new FileInfo(videoPath).Length == 0
                 || !File.Exists(tracePath) || File.ReadAllLines(tracePath).Length < 4
                 || !snaps.Any(path => path.EndsWith("_start.png", StringComparison.Ordinal))
                 || !snaps.Any(path => path.EndsWith("_420000ms_score_7min.png", StringComparison.Ordinal))
@@ -5373,9 +5379,20 @@ static class HyunggaStressTest
                         failures++;
                         break;
                     }
-                    sim.Advance(cmd, (int)Math.Min(420_000 - sim.ElapsedMs, intervals[tick++ % intervals.Length]));
+                    long startedAt = sim.ElapsedMs;
+                    sim.Advance(cmd, (int)Math.Min(420_000 - startedAt, intervals[tick++ % intervals.Length]));
+                    if (cmd.PickupWithStep && sim.ElapsedMs - startedAt >= 230)
+                        pilot.RecordCompletedPickupStep(startedAt + 230);
                 }
-                Console.WriteLine($"farm seed={seed} hp={hp} moving={moving} ms={sim.ElapsedMs} floors={sim.FloorsCleared} kills={sim.Kills} normal={sim.LootCollected - sim.PurpleCollected} purple={sim.PurpleCollected} points={sim.LootCollected + .25 * sim.PurpleCollected:F2} wall={sim.StaticWallRubTicks}");
+                int collectedWeight = 4 * sim.LootCollected + sim.PurpleCollected;
+                double? pickupRate = sim.ReachableDropWeight > 0 ? (double)collectedWeight / sim.ReachableDropWeight : null;
+                double reachableKillsPerMinute = sim.ReachableKills * 60_000.0 / sim.ElapsedMs;
+                double? comparisonScore = pickupRate * pickupRate * reachableKillsPerMinute;
+                Console.WriteLine($"farm seed={seed} hp={hp} moving={moving} ms={sim.ElapsedMs} floors={sim.FloorsCleared} "
+                    + $"kills={sim.Kills} reachableKills/min={reachableKillsPerMinute:F2} "
+                    + $"normal={sim.LootCollected - sim.PurpleCollected} purple={sim.PurpleCollected} points={collectedWeight / 4.0:F2} "
+                    + $"reachableDrops={sim.ReachableDrops} inaccessibleDrops={sim.InaccessibleDrops} "
+                    + $"pickupRate={pickupRate?.ToString("P1") ?? "N/A"} score={comparisonScore?.ToString("F2") ?? "N/A"} wall={sim.StaticWallRubTicks}");
                 if (sim.Kills == 0 || sim.LootCollected == 0 || sim.LootCollected > sim.Kills || sim.StaticWallRubTicks != 0)
                     failures++;
             }
@@ -5396,6 +5413,11 @@ static class HyunggaStressTest
         private int frameNumber;
         public int Kills { get; private set; }
         public int PurpleCollected { get; private set; }
+        public int ReachableKills { get; private set; }
+        public int ReachableDrops { get; private set; }
+        public int InaccessibleDrops { get; private set; }
+        // Integer quarter-points keep the 1 : 1.25 item weights exact.
+        public int ReachableDropWeight { get; private set; }
         private readonly HashSet<TilePos> pillars = new();
         private readonly HashSet<TilePos> verticalTrees = new(); // 바람의나라 스타일: 위/아래 진입만 막고 좌/우는 통과 가능
         private readonly List<(TilePos Pos, LootKind Kind, bool Reachable)> floorLoot = new();
@@ -5563,8 +5585,24 @@ static class HyunggaStressTest
                                     {
                                         int roll = farmDropRoll[mp];
                                         farmDropRoll.Remove(mp);
+                                        bool reachable = mp != sMob.ExitPortal && mp != sMob.AvoidPortal
+                                            && HasBfsPath(sMob, hereTile, mp, (tile, _) =>
+                                                tile.X < 1 || tile.X >= sMob.MaxX || tile == sMob.ExitPortal
+                                                || sMob.IsStaticBlocked(tile), useRecordedSweepPolicy: true);
+                                        if (reachable)
+                                            ReachableKills++;
                                         if (roll < 8)
-                                            floorLoot.Add((mp, roll < 5 ? LootKind.Hobak : LootKind.Jinhobak, true));
+                                        {
+                                            var kind = roll < 5 ? LootKind.Hobak : LootKind.Jinhobak;
+                                            floorLoot.Add((mp, kind, reachable));
+                                            if (reachable)
+                                            {
+                                                ReachableDrops++;
+                                                ReachableDropWeight += kind == LootKind.Jinhobak ? 5 : 4;
+                                            }
+                                            else
+                                                InaccessibleDrops++;
+                                        }
                                     }
                                 }
                                 else
@@ -5634,16 +5672,7 @@ static class HyunggaStressTest
                 pinkBalloon = null;
 
             if (cmd.PickupWithStep || cmd.Tap == GameKey.Comma || cmd.Tap == GameKey.RightControl)
-            {
-                int idx = floorLoot.FindIndex(l => l.Reachable && l.Pos.X == X && l.Pos.Y == Y);
-                if (idx >= 0)
-                {
-                    if (floorLoot[idx].Kind == LootKind.Jinhobak)
-                        PurpleCollected++;
-                    floorLoot.RemoveAt(idx);
-                    LootCollected++;
-                }
-            }
+                CollectUnderfoot();
 
             if (Floor == 0 && (X == 70 || X == 69) && Y == 122 && cmd.Tap == GameKey.Up)
             {
@@ -5735,6 +5764,19 @@ static class HyunggaStressTest
                     }
                 }
             }
+            if (farmMobHp > 0 && cmd.PickupWithStep && dtMs >= 230)
+                CollectUnderfoot();
+        }
+
+        private void CollectUnderfoot()
+        {
+            int index = floorLoot.FindIndex(loot => loot.Reachable && loot.Pos.X == X && loot.Pos.Y == Y);
+            if (index < 0)
+                return;
+            if (floorLoot[index].Kind == LootKind.Jinhobak)
+                PurpleCollected++;
+            floorLoot.RemoveAt(index);
+            LootCollected++;
         }
 
         private void ResetFloorState(bool town, int nextFloor = 0)
@@ -5782,6 +5824,16 @@ static class HyunggaStressTest
                         movingMobs.Add(pos);
                         farmDropRoll[pos] = (farmSeed + pos.X * 17 + pos.Y * 23 + Floor * 7) % 10;
                     }
+                }
+                // Visible loot from a ranged kill on a blocked tile is outside the pickup denominator.
+                TilePos? unreachable = Enumerable.Range(0, spec.MaxX + 1)
+                    .SelectMany(x => Enumerable.Range(0, spec.MaxY + 1).Select(y => new TilePos(x, y)))
+                    .Where(tile => tile.ManhattanTo(spec.Spawn) <= 5 && spec.IsStaticBlocked(tile))
+                    .OrderBy(tile => tile.ManhattanTo(spec.Spawn)).Select(tile => (TilePos?)tile).FirstOrDefault();
+                if (unreachable is TilePos blockedDrop)
+                {
+                    floorLoot.Add((blockedDrop, LootKind.Jinhobak, false));
+                    InaccessibleDrops++;
                 }
                 return;
             }

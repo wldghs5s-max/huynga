@@ -6,7 +6,7 @@ static class FarmTravelAudit
 {
     public static int Run()
     {
-        int failures = CheckF9SouthDrop() + CheckSlideLandings() + CheckSubPcStall(false) + CheckSubPcStall(true);
+        int failures = CheckF9SouthDrop() + CheckSlideLandings() + CheckReappearingBurstDrop() + CheckSubPcStall(false) + CheckSubPcStall(true) + CheckDeadlock025031AndClosedLoopPickups() + CheckPostCapExceptionSnapshots();
         // 011239 at 1754418ms: first Left was sent, the second was suppressed
         // for a HUD sample. A missing sample cannot prove two failed steps.
         var retryPilot = NewPilot();
@@ -230,6 +230,43 @@ static class FarmTravelAudit
         }
         Console.WriteLine($"F9 002349 moving camera to pickup at (7,18): failures={failures}");
         return failures;
+    }
+
+    private static int CheckReappearingBurstDrop()
+    {
+        // 094613: the F1 pumpkin at (8,6) was hidden at landing and visible again from (8,7).
+        var pilot = NewPilot();
+        TilePos source = new(8, 7), target = new(8, 6);
+        var drop = new DetectedLoot(LootKind.Hobak, target, 514, 378, 1, 430);
+        var approach = pilot.Step(Observe(1, source, 1000) with { LootDrops = [drop] });
+        pilot.RecordCompletedPickupStep(1230);
+        pilot.Step(Observe(1, target, 1360));
+        var firstSight = pilot.Step(Observe(1, source, 1650) with { LootDrops = [drop] });
+        var retry = pilot.Step(Observe(1, source, 1900) with { LootDrops = [drop] });
+        pilot.RecordCompletedPickupStep(2130);
+        pilot.Step(Observe(1, target, 2260));
+        var afterFailure = new[] { 2550, 2800, 3100, 5000 }.Select(ms =>
+            pilot.Step(Observe(1, source, ms) with { LootDrops = [drop] })).ToArray();
+        // Main PC 014022: both items were still detected on the first HUD-confirmed landing.
+        foreach (var (from, to, kind) in new[] {
+            (new TilePos(2, 11), new TilePos(2, 12), LootKind.Hobak),
+            (new TilePos(5, 10), new TilePos(4, 10), LootKind.Jinhobak) })
+        {
+            var landingPilot = NewPilot();
+            var item = drop with { Tile = to, Kind = kind };
+            if (!landingPilot.Step(Observe(1, from, 1000) with { LootDrops = [item] }).PickupWithStep)
+                return 1;
+            landingPilot.RecordCompletedPickupStep(1230);
+            var landed = landingPilot.Step(Observe(1, to, 1369) with { LootDrops = [item] });
+            var next = landingPilot.Step(Observe(1, to, 1570) with { LootDrops = [item] });
+            if (landed.Tap != GameKey.Comma || landed.Hold != null || next.Tap == GameKey.Comma)
+                return 1;
+        }
+        bool passed = approach.PickupWithStep && !firstSight.PickupWithStep
+            && retry.PickupWithStep && retry.Tap == GameKey.Up
+            && afterFailure.All(cmd => !cmd.PickupWithStep && cmd.Tap != GameKey.Comma);
+        Console.WriteLine($"F1 094613 remaining pumpkin: first={firstSight.PickupWithStep} retry={retry.PickupWithStep}/{retry.Tap} bounded={passed}");
+        return passed ? 0 : 1;
     }
 
     private static int CheckSlideLandings()
@@ -517,6 +554,305 @@ static class FarmTravelAudit
             && loggedAfterDetour >= 8 && retriesAfterDetour == 0;
         Console.WriteLine($"F8 160255 retry at (20,15): oldSouth={loggedSouthSteps}+{loggedAfterDetour} newSouth={failedSouthSteps}+{retriesAfterDetour} detoured={changedDirection} pass={pass}");
         return pass ? 0 : 1;
+    }
+
+    private static int CheckDeadlock025031AndClosedLoopPickups()
+    {
+        int failures = 0;
+        void Verify(bool cond, string msg)
+        {
+            Console.WriteLine($"  [025031/ClosedLoop] {msg} {(cond ? "PASS" : "FAIL")}");
+            if (!cond) failures++;
+        }
+
+        // 1. Real 025031 trace slice replay: fixed F3 BlockedEdges (24,5)-(24,4) prevents Up-into-wall at 1862176ms
+        using var slice = typeof(FarmTravelAudit).Assembly.GetManifestResourceStream("fixtures/f3-loot-deadlock.jsonl")
+            ?? throw new InvalidDataException("Missing F3 loot regression observations");
+        using (var reader = new StreamReader(slice))
+        {
+            var slicePilot = NewPilot();
+            var sliceRows = reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => JsonSerializer.Deserialize<HuntTraceEntry>(l)!);
+            HyunggaCommand? at1862176 = null;
+            foreach (HuntTraceEntry r in sliceRows)
+            {
+                if (r.Ms < 1859000 || r.Ms > 1864000) continue;
+                var c = slicePilot.Step(ObserveTrace(r));
+                if (r.Ms == 1862176) at1862176 = c;
+            }
+            bool reroutedFrom245 = at1862176 is { } c186 && c186.Tap != GameKey.Up
+                && (c186.Hold ?? c186.Tap) is GameKey.Left or GameKey.Right;
+            Verify(reroutedFrom245, $"025031 1862176ms (24,5) wall-edge Up blocked -> detour ({at1862176?.Hold}/{at1862176?.Tap}: {at1862176?.StatusNote})");
+        }
+
+        // 2. Closed-loop: North fails, East succeeds (on unblocked F3 (26,11)->(26,10) with occlusion on south tile)
+        Verify(RecordedSweep.GetFloor(3).CanStep(new(26, 11), GameKey.Up), "F3 (26,11)->(26,10) is unblocked in map spec");
+        {
+            var p = NewPilot();
+            p.Step(Observe(3, new(24, 9), 1000)); // Enter near wp 10->11 ((24,17) south)
+            TilePos pos = new(26, 11), dropPos = new(26, 10);
+            DetectedLoot drop = new(LootKind.Hobak, dropPos, 756, 375, 1, 350);
+            bool collected = false, sawOriginWait = false, oppositeCutIn = false, dashCutIn = false, sawEdgeDefer = false;
+            int maxAttempts = 0;
+            bool budgetRegressed = false;
+            long t = 1300;
+            for (int tick = 0; tick < 45; tick++)
+            {
+                bool occluded = tick > 0 && pos == new TilePos(26, 11);
+                var drops = (collected || occluded) ? Array.Empty<DetectedLoot>() : [drop with { DistanceTiles = pos.ManhattanTo(dropPos) }];
+                var cmd = p.Step(Observe(3, pos, t) with { LootDrops = drops });
+                if (cmd.PickupWithStep) p.RecordCompletedPickupStep(t + 230);
+                var diag = p.LastLootDiagnostic;
+                if (diag is not null)
+                {
+                    if (diag.LandingObservation == "origin_wait")
+                    {
+                        sawOriginWait = true;
+                        if (cmd.Hold == GameKey.Down || cmd.Tap == GameKey.Digit2) oppositeCutIn = true;
+                    }
+                    if (diag.TargetDecision == "defer_edge_reroute") sawEdgeDefer = true;
+                    if (diag.CumulativeAttempts < maxAttempts) budgetRegressed = true;
+                    maxAttempts = Math.Max(maxAttempts, diag.CumulativeAttempts);
+                }
+                if (cmd.Tap == GameKey.Digit2 && pos == new TilePos(26, 11)) dashCutIn = true;
+                if (pos == dropPos && (cmd.Tap == GameKey.Comma || collected)) collected = true;
+                GameKey? mv = cmd.Hold ?? (cmd.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right ? cmd.Tap : null);
+                if (mv is GameKey mk)
+                {
+                    TilePos next = mk switch
+                    {
+                        GameKey.Up => new(pos.X, pos.Y - 1),
+                        GameKey.Down => new(pos.X, pos.Y + 1),
+                        GameKey.Left => new(pos.X - 1, pos.Y),
+                        GameKey.Right => new(pos.X + 1, pos.Y),
+                        _ => pos
+                    };
+                    bool blockedSouthEdge = pos == new TilePos(26, 11) && mk == GameKey.Up;
+                    if (!blockedSouthEdge && RecordedSweep.GetFloor(3).CanStep(pos, mk))
+                    {
+                        pos = next;
+                        if (pos == dropPos && cmd.PickupWithStep) collected = true;
+                    }
+                }
+                t += 260;
+                if (collected && p.Phase == PilotPhase.HuntFloor && pos.Y >= 12) break;
+            }
+            bool resumed = collected && p.Phase == PilotPhase.HuntFloor;
+            Verify(sawOriginWait && !oppositeCutIn && !dashCutIn && sawEdgeDefer && !budgetRegressed && collected && resumed,
+                $"north fails & east succeeds (wait={sawOriginWait}, oppCut={oppositeCutIn}, dash={dashCutIn}, defer={sawEdgeDefer}, bugReset={budgetRegressed}, picked={collected}, resumed={resumed})");
+        }
+
+        // 3. Closed-loop: All 4 approaches unreachable -> bounded attempts, deferred, waypoint sweep resumes
+        {
+            var p = NewPilot();
+            p.Step(Observe(3, new(24, 9), 1000));
+            TilePos pos = new(26, 11), dropPos = new(26, 10);
+            DetectedLoot drop = new(LootKind.Hobak, dropPos, 756, 375, 1, 350);
+            bool deferred = false, reacquiredAfterDefer = false, sweepResumed = false;
+            int totalPickupSteps = 0;
+            long t = 1300;
+            for (int tick = 0; tick < 45; tick++)
+            {
+                bool occluded = tick > 0 && pos == new TilePos(26, 11);
+                var drops = occluded ? Array.Empty<DetectedLoot>() : [drop with { DistanceTiles = pos.ManhattanTo(dropPos) }];
+                var cmd = p.Step(Observe(3, pos, t) with { LootDrops = drops });
+                if (cmd.PickupWithStep)
+                {
+                    totalPickupSteps++;
+                    p.RecordCompletedPickupStep(t + 230);
+                }
+                if (deferred && p.Phase == PilotPhase.LootPickup && cmd.StatusNote.Contains("26, Y = 10"))
+                    reacquiredAfterDefer = true;
+                if (p.LastLootDiagnostic?.DeferralReason is "attempt_budget_exhausted" or "all_edges_unreachable")
+                    deferred = true;
+                GameKey? mv = cmd.Hold ?? (cmd.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right ? cmd.Tap : null);
+                if (mv is GameKey mk)
+                {
+                    TilePos next = mk switch
+                    {
+                        GameKey.Up => new(pos.X, pos.Y - 1),
+                        GameKey.Down => new(pos.X, pos.Y + 1),
+                        GameKey.Left => new(pos.X - 1, pos.Y),
+                        GameKey.Right => new(pos.X + 1, pos.Y),
+                        _ => pos
+                    };
+                    if (next != dropPos && RecordedSweep.GetFloor(3).CanStep(pos, mk))
+                        pos = next;
+                }
+                if (deferred && p.Phase == PilotPhase.HuntFloor && pos.Y >= 14)
+                {
+                    sweepResumed = true;
+                    break;
+                }
+                t += 260;
+            }
+            Verify(deferred && !reacquiredAfterDefer && sweepResumed && totalPickupSteps <= 3,
+                $"all directions unreachable deferred cleanly (deferred={deferred}, reacq={reacquiredAfterDefer}, sweep={sweepResumed}, bursts={totalPickupSteps})");
+        }
+
+        // 4. Closed-loop: Delayed HUD update (Subcase A: picked on arrival; Subcase B: underfoot on arrival)
+        {
+            TilePos from = new(26, 11), to = new(26, 10);
+            DetectedLoot item = new(LootKind.Hobak, to, 756, 375, 1, 350);
+
+            var pGone = NewPilot();
+            pGone.Step(Observe(3, new(24, 9), 700));
+            var appA = pGone.Step(Observe(3, from, 1000) with { LootDrops = [item] });
+            pGone.RecordCompletedPickupStep(1230);
+            var waitA = pGone.Step(Observe(3, from, 1350)); // HUD delayed, drop occluded
+            var landA = pGone.Step(Observe(3, to, 1500));   // HUD catches up, drop gone
+            Verify(appA.PickupWithStep && waitA.Hold is null && waitA.Tap is null && !waitA.PickupWithStep
+                && pGone.LastLootDiagnostic is not { TargetDecision: "release_deferred" }
+                && landA.Tap != GameKey.Comma && pGone.Phase == PilotPhase.HuntFloor,
+                $"delayed HUD gone-on-landing (wait={waitA.StatusNote}, landPhase={pGone.Phase}, landTap={landA.Tap})");
+
+            var pRem = NewPilot();
+            pRem.Step(Observe(3, new(24, 9), 700));
+            var appB = pRem.Step(Observe(3, from, 1000) with { LootDrops = [item] });
+            pRem.RecordCompletedPickupStep(1230);
+            var waitB = pRem.Step(Observe(3, from, 1350));
+            var landB = pRem.Step(Observe(3, to, 1500) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var reviewB = pRem.Step(Observe(3, to, 1700) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var doneB = pRem.Step(Observe(3, to, 1780) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var sweepB = pRem.Step(Observe(3, to, 2000));
+            Verify(appB.PickupWithStep && waitB.Hold is null && waitB.Tap is null
+                && landB.Tap == GameKey.Comma && landB.Hold is null
+                && reviewB.Tap != GameKey.Comma && doneB.Tap != GameKey.Comma
+                && sweepB.Tap != GameKey.Comma && pRem.Phase == PilotPhase.HuntFloor,
+                $"delayed HUD still-underfoot (wait={waitB.Tap}, land={landB.Tap}, done={doneB.Tap}, sweep={sweepB.Hold}/{pRem.Phase})");
+        }
+
+        // 5. Normal one-shot pickup: 0 extra waits, 0 extra comma, immediate sweep resumption
+        {
+            var pNorm = NewPilot();
+            pNorm.Step(Observe(3, new(24, 9), 700));
+            var appN = pNorm.Step(Observe(3, new(26, 11), 1000) with { LootDrops = [new(LootKind.Hobak, new(26, 10), 756, 375, 1, 350)] });
+            pNorm.RecordCompletedPickupStep(1230);
+            var landN = pNorm.Step(Observe(3, new(26, 10), 1360));
+            Verify(appN.PickupWithStep && landN.Tap != GameKey.Comma && pNorm.Phase == PilotPhase.HuntFloor && (landN.Hold ?? landN.Tap) is not null,
+                $"normal one-shot fast flow (tap={appN.Tap}/pws={appN.PickupWithStep}, landTap={landN.Tap}, phase={pNorm.Phase})");
+        }
+
+        {
+            var pilot = NewPilot();
+            TilePos near = new(26, 11), target = new(26, 10);
+            var item = new DetectedLoot(LootKind.Hobak, target, 756, 375, 1, 350);
+            pilot.Step(Observe(3, new(24, 9), 700));
+            long failedAt = 0;
+            for (long t = 1000; t <= 12_000; t += 250)
+            {
+                TilePos far = new(26, t % 500 == 0 ? 14 : 15);
+                pilot.Step(Observe(3, far, t) with { LootDrops = [item with { DistanceTiles = far.ManhattanTo(target) }] });
+                if (pilot.LastLootDiagnostic?.DeferralReason == "chase_effort_exhausted")
+                {
+                    failedAt = t;
+                    break;
+                }
+            }
+            var nearby = pilot.Step(Observe(3, near, failedAt + 2000) with { LootDrops = [item] });
+            Verify(failedAt > 0 && nearby.PickupWithStep && nearby.Tap == GameKey.Up,
+                $"distant chase deferred, one direct retry when patrol gets close (failedAt={failedAt}, action={nearby.StatusNote})");
+        }
+
+        // 6. Distinct adjacent drops of same kind + AoE wall drop ignored
+        {
+            var pAdj = NewPilot();
+            pAdj.Step(Observe(3, new(24, 9), 1000));
+            TilePos pos = new(26, 11), blockedDrop = new(26, 10), openDrop = new(27, 10), wallDrop = new(20, 10);
+            bool pickedOpen = false;
+            long t = 1300;
+            for (int tick = 0; tick < 35; tick++)
+            {
+                var drops = new List<DetectedLoot> { new(LootKind.Hobak, wallDrop, 450, 375, pos.ManhattanTo(wallDrop), 350), new(LootKind.Hobak, blockedDrop, 756, 375, pos.ManhattanTo(blockedDrop), 350) };
+                if (!pickedOpen) drops.Add(new(LootKind.Hobak, openDrop, 810, 375, pos.ManhattanTo(openDrop), 350));
+                var cmd = pAdj.Step(Observe(3, pos, t) with { LootDrops = drops });
+                if (cmd.PickupWithStep) pAdj.RecordCompletedPickupStep(t + 230);
+                GameKey? mv = cmd.Hold ?? (cmd.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right ? cmd.Tap : null);
+                if (mv is GameKey mk)
+                {
+                    TilePos next = mk switch
+                    {
+                        GameKey.Up => new(pos.X, pos.Y - 1),
+                        GameKey.Down => new(pos.X, pos.Y + 1),
+                        GameKey.Left => new(pos.X - 1, pos.Y),
+                        GameKey.Right => new(pos.X + 1, pos.Y),
+                        _ => pos
+                    };
+                    if (next != blockedDrop && RecordedSweep.GetFloor(3).CanStep(pos, mk))
+                    {
+                        pos = next;
+                        if (pos == openDrop && cmd.PickupWithStep) pickedOpen = true;
+                    }
+                }
+                if (pos == openDrop && cmd.Tap == GameKey.Comma) pickedOpen = true;
+                t += 260;
+                if (pickedOpen && pAdj.Phase == PilotPhase.HuntFloor) break;
+            }
+            Verify(pickedOpen, $"distinct adjacent drops + wall drop isolation (pickedOpen={pickedOpen}, endPos={pos})");
+        }
+
+        return failures;
+    }
+
+    private static int CheckPostCapExceptionSnapshots()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "hyungga-exc-snap-" + Guid.NewGuid().ToString("N")[..8]);
+        int failures = 0;
+        try
+        {
+            using var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+            var pilot = NewPilot();
+            using (var recorder = new HuntTelemetryRecorder(tempDir))
+            {
+                long ms = 100;
+                var obsBase = Observe(3, new(24, 9), ms);
+                // First tick + 159 loot_try ticks reach the normal 160 snapshot cap (pace so bounded worker queue encodes every PNG).
+                for (int i = 0; i < 160; i++)
+                {
+                    var o = i < 159 ? (obsBase with { ElapsedMs = ms }) : Observe(3, new(25, 7), ms);
+                    if (i == 0 || i == 159) pilot.Step(o);
+                    var c = new HyunggaCommand(null, i == 0 ? null : GameKey.Comma, null, false, null, "norm");
+                    recorder.RecordTick(frame, ms, o, c, pilot, isFirstTick: i == 0);
+                    ms += 1300;
+                    Thread.Sleep(28);
+                }
+                Thread.Sleep(250);
+                // Normal tick after 160 cap must NOT create a snapshot; prolonged loot repeat tick MUST create a repeat_* exception snapshot.
+                var extraNormal = new HyunggaCommand(null, GameKey.Comma, null, false, null, "norm");
+                recorder.RecordTick(frame, ms, Observe(3, new(25, 7), ms), extraNormal, pilot, isFirstTick: false);
+                ms += 1300;
+                Thread.Sleep(60);
+                int beforeExceptionCount = Directory.GetFiles(Path.Combine(tempDir, "snapshots"), "*.png").Length;
+
+                var d = new DetectedLoot(LootKind.Hobak, new(26, 10), 756, 375, 1, 350);
+                for (int k = 0; k < 5; k++)
+                {
+                    var lo = Observe(3, new(26, 11), ms) with { LootDrops = [d] };
+                    var lc = pilot.Step(lo);
+                    if (lc.PickupWithStep) pilot.RecordCompletedPickupStep(ms + 100);
+                    recorder.RecordTick(frame, ms, lo, lc, pilot, isFirstTick: false);
+                    ms += 400;
+                    Thread.Sleep(35);
+                }
+                Thread.Sleep(250);
+                if (beforeExceptionCount != 160)
+                {
+                    Console.WriteLine($"  [Telemetry] expected 160 before exception, got {beforeExceptionCount}");
+                    failures++;
+                }
+            }
+            string[] snaps = Directory.GetFiles(Path.Combine(tempDir, "snapshots"), "*.png");
+            bool hasRepeat = snaps.Any(s => Path.GetFileName(s).Contains("repeat_"));
+            bool pass = snaps.Length > 160 && snaps.Length <= 172 && hasRepeat;
+            Console.WriteLine($"  [Telemetry] post-cap exception snapshot count={snaps.Length} hasRepeat={hasRepeat} pass={pass}");
+            if (!pass) failures++;
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+        return failures;
     }
 
     private static HyunggaObservation Observe(int floor, TilePos pos, long ms) =>

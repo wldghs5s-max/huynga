@@ -105,7 +105,7 @@ sealed record FloorSpec(
             return from.X == 20 ? dir == GameKey.Left : dir == GameKey.Up;
         if (dir == GameKey.Down && IsDownBlocked(next))
             return false;
-        if (Floor == 10 && ((next.X is 16 or 17 && next.Y is 6 or 7)))
+        if (Floor == 10 && ((next.X is 16 or 17 && next.Y == 6) || (from.Y >= 8 && next.X is 16 or 17 && next.Y == 7)))
             return false;
         if (IsStaticEdgeBlocked(from, next))
             return false;
@@ -279,7 +279,8 @@ static class HyunggaMaps
                 (new(18, 21), new(18, 20)),
                 (new(20, 20), new(20, 19)),
                 (new(14, 22), new(14, 21)),
-                (new(23, 18), new(23, 17))
+                (new(23, 18), new(23, 17)),
+                (new(24, 5), new(24, 4)) // 025031/실전 누적 0/155↑, 0/34↓ 검증; (24,4) 자체는 동/서/북 통과 가능
             ]),
         new(
             Floor: 4,
