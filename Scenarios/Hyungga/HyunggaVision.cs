@@ -46,6 +46,7 @@ sealed class HyunggaVision : IDisposable
     private readonly Mat purpleBrightMask = new();
     private readonly Mat purpleDimMask = new();
     private readonly Mat carrotMask = new();
+    private readonly Mat brightWhiteMask = new();
     private readonly Mat hobakCore = new();
     private readonly Mat jinhobakCore = new();
     private readonly Mat f9SouthWall;
@@ -286,6 +287,7 @@ sealed class HyunggaVision : IDisposable
         Cv2.MorphologyEx(purpleMask, purpleMask, MorphTypes.Close, closeKernel5);
         Cv2.MorphologyEx(purpleDimMask, purpleDimMask, MorphTypes.Close, closeKernel5);
         Cv2.InRange(pfHsv, new Scalar(8, 145, 150), new Scalar(26, 255, 255), carrotMask);
+        Cv2.InRange(pfHsv, new Scalar(0, 0, 210), new Scalar(180, 45, 255), brightWhiteMask);
 
         int gn = Cv2.ConnectedComponentsWithStats(greenCombinedMask, labels, stats, centroids);
         for (int i = 1; i < gn; i++)
@@ -360,10 +362,15 @@ sealed class HyunggaVision : IDisposable
                 bool coreOk = MatchesHobakCore(cxPf, cyPf);
                 if ((InsidePlayerSprite(px, py) || IsCarrotCursor(left, top, w, h)) && !coreOk)
                     continue;
-                if (area >= 180 && (brightPx >= 45 || coreOk))
+                bool mutedRingHobak = area >= 400 && w >= 28 && h >= 28
+                    && ratio is >= 0.75 and <= 1.35 && fill >= 0.35
+                    && HasMutedLootCore(cxPf, cyPf, LootKind.Hobak)
+                    && MatchesLootCore(cxPf, cyPf, hobakCore, 0.62);
+                if (area >= 180 && (brightPx >= 45 || coreOk || mutedRingHobak))
                     AddLootCandidateUnique(drops, LootKind.Hobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
             }
-            else if (area >= 280 && w >= 22 && h >= 22 && ratio <= 1.60 && fill >= 0.30 && brightPx >= 80)
+            else if (area >= 280 && w >= 22 && h >= 22 && ratio <= 1.60 && fill >= 0.30 && brightPx >= 80
+                && !HasBrightWhiteCloud(left, top, w, h))
             {
                 AddLootCandidateUnique(drops, LootKind.Jinhobak, px, py, area, playerFoot, coordX, coordY, spec.MaxX, spec.MaxY);
             }
@@ -410,6 +417,9 @@ sealed class HyunggaVision : IDisposable
                 continue;
             }
 
+            using var brightInside = new Mat(purpleBrightMask, new Rect(left, top, w, h));
+            int brightPixels = Cv2.CountNonZero(brightInside);
+
             bool largeRoundDim = area >= 550 && w is >= 30 and <= 44 && h is >= 30 and <= 44
                 && ratio is >= 0.80 and <= 1.25 && fill >= 0.45
                 && purplePixels >= 100;
@@ -418,8 +428,7 @@ sealed class HyunggaVision : IDisposable
             if (largeRoundDim && area >= 600 && w >= 34 && h >= 34 && purplePixels >= 160)
             {
                 // A full-sized purple rim still shows through dark terrain when the core is muted.
-                using var brightInside = new Mat(purpleBrightMask, new Rect(left, top, w, h));
-                if (Cv2.CountNonZero(brightInside) >= 36)
+                if (brightPixels >= 36)
                     minCore = 0.43;
             }
             else if (area is >= 350 and <= 550 && w is >= 34 and <= 42 && h is >= 24 and <= 33
@@ -433,6 +442,19 @@ sealed class HyunggaVision : IDisposable
             if (largeRoundDim && area >= 650 && w >= 36 && h >= 35 && haloPixels >= 490
                 && HasMutedLootCore(cxPf, cyPf, LootKind.Jinhobak))
                 minCore = purplePixels >= 150 ? 0.40 : 0.30;
+
+            bool dimRoofJinhobak = area >= 300 && w >= 22 && h >= 22
+                && ratio is >= 0.75 and <= 1.35 && fill >= 0.38
+                && purplePixels >= 200 && brightPixels >= 28 && haloPixels >= 280
+                && !InsidePlayerSprite(cxPf + PlayfieldRect.X, cyPf + PlayfieldRect.Y)
+                && !IsCarrotCursor(left, top, w, h)
+                && !HasBrightWhiteCloud(left, top, w, h)
+                && HasMutedLootCore(cxPf, cyPf, LootKind.Jinhobak);
+            if (dimRoofJinhobak)
+            {
+                minCore = Math.Min(minCore, 0.36);
+                coreOffsetY = 0;
+            }
 
             cyPf += coreOffsetY;
             if (!MatchesJinhobakCore(cxPf, cyPf, minCore))
@@ -584,6 +606,19 @@ sealed class HyunggaVision : IDisposable
 
         using var region = new Mat(carrotMask, new Rect(x0, y0, x1 - x0, y1 - y0));
         return Cv2.CountNonZero(region) >= 35;
+    }
+
+    private bool HasBrightWhiteCloud(int left, int top, int w, int h)
+    {
+        int x0 = Math.Max(0, left - 4);
+        int y0 = Math.Max(0, top - 4);
+        int x1 = Math.Min(brightWhiteMask.Width, left + w + 4);
+        int y1 = Math.Min(brightWhiteMask.Height, top + h + 4);
+        if (x1 <= x0 || y1 <= y0)
+            return false;
+
+        using var region = new Mat(brightWhiteMask, new Rect(x0, y0, x1 - x0, y1 - y0));
+        return Cv2.CountNonZero(region) >= 120;
     }
 
     private static void AddLootCandidateUnique(
@@ -1190,6 +1225,7 @@ sealed class HyunggaVision : IDisposable
         purpleBrightMask.Dispose();
         purpleDimMask.Dispose();
         carrotMask.Dispose();
+        brightWhiteMask.Dispose();
         hobakCore.Dispose();
         jinhobakCore.Dispose();
         f9SouthWall.Dispose();

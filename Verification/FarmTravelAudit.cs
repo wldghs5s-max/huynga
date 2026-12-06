@@ -6,7 +6,7 @@ static class FarmTravelAudit
 {
     public static int Run()
     {
-        int failures = CheckF9SouthDrop() + CheckSlideLandings() + CheckReappearingBurstDrop() + CheckSubPcStall(false) + CheckSubPcStall(true) + CheckDeadlock025031AndClosedLoopPickups() + CheckPostCapExceptionSnapshots();
+        int failures = CheckF9SouthDrop() + CheckSlideLandings() + CheckReappearingBurstDrop() + CheckSubPcStall(false) + CheckSubPcStall(true) + CheckDeadlock025031AndClosedLoopPickups() + CheckLootReviewRegressions() + CheckPostCapExceptionSnapshots();
         // 011239 at 1754418ms: first Left was sent, the second was suppressed
         // for a HUD sample. A missing sample cannot prove two failed steps.
         var retryPilot = NewPilot();
@@ -344,6 +344,8 @@ static class FarmTravelAudit
         bool archive = string.Equals(new DirectoryInfo(recordings).Name, "replay-cases", StringComparison.OrdinalIgnoreCase);
         foreach (string dir in Directory.EnumerateDirectories(recordings, "hunt_*").Order())
         {
+            if (archive && !File.Exists(Path.Combine(dir, "trace.jsonl")))
+                continue;
             if (Path.GetFileName(dir) == "hunt_20261204_011227")
                 mismatches += CheckRecordedStalls(Path.Combine(dir, "trace.jsonl"));
             if (Path.GetFileName(dir) == "hunt_20261204_160255")
@@ -792,6 +794,256 @@ static class FarmTravelAudit
         }
 
         return failures;
+    }
+
+    private static int CheckLootReviewRegressions()
+    {
+        string? repoRoot = TryFindRepoRoot();
+        string? casesRoot = repoRoot is not null ? Path.Combine(repoRoot, "analysis", "replay-cases") : null;
+        if (casesRoot is null || !Directory.Exists(casesRoot))
+        {
+            Console.WriteLine("  [loot-review] analysis/replay-cases not found; skipping external clip regression.");
+            return 0;
+        }
+
+        int failures = 0;
+        void Verify(bool cond, string msg)
+        {
+            Console.WriteLine($"  [loot-review] {msg} {(cond ? "PASS" : "FAIL")}");
+            if (!cond) failures++;
+        }
+
+        using var vision = new HyunggaVision();
+
+        // 1. F3 persistent Jinhobak (101116/186000-192000) -> exact tile (7,2) across PNG + clip frames + pilot approach
+        {
+            string dir = Path.Combine(casesRoot, "hunt_20261206_101116", "loot-review-186000-192000");
+            using Mat img0030 = DecodeImage(Path.Combine(dir, "0030_188500ms_stuck.png"));
+            List<DetectedLoot> drops0030 = vision.DetectLootDrops(img0030, 12, 2, 3);
+            bool pngDetected = drops0030.Any(d => d.Kind == LootKind.Jinhobak && d.Tile == new TilePos(7, 2) && d.DistanceTiles == 5);
+            Verify(pngDetected, $"F3 0030 PNG detects Jinhobak@(7,2) (count={drops0030.Count}, got={string.Join(",", drops0030.Select(d => $"{d.Kind}@{d.Tile}"))})");
+
+            Dictionary<int, long> frameMs = LoadClipTimestamps(Path.Combine(dir, "video-frame-times.csv"));
+            Dictionary<long, HuntTraceEntry> traceByMs = LoadTraceRows(Path.Combine(dir, "trace-slice.jsonl")).ToDictionary(r => r.Ms);
+            List<Mat> frames = LoadNormalizedClipFrames(Path.Combine(dir, "clip.avi"));
+            try
+            {
+                int exact72Frames = 0, nearFrames = 0;
+                for (int fi = 1; fi <= 13 && fi < frames.Count; fi++)
+                {
+                    if (!frameMs.TryGetValue(fi, out long ms) || !traceByMs.TryGetValue(ms, out HuntTraceEntry? row)
+                        || row.X is not int px || row.Y is not int py)
+                        continue;
+                    List<DetectedLoot> clipDrops = vision.DetectLootDrops(frames[fi], px, py, 3);
+                    if (fi <= 11 && clipDrops.Any(d => d.Kind == LootKind.Jinhobak && d.Tile == new TilePos(7, 2)))
+                        exact72Frames++;
+                    else if (fi >= 12 && clipDrops.Any(d => d.Kind == LootKind.Jinhobak && d.Tile.Y == 2 && d.Tile.X is 7 or 8))
+                        nearFrames++;
+                }
+                Verify(exact72Frames == 11 && nearFrames == 2,
+                    $"F3 clip frames 1..11@(7,2)={exact72Frames}/11, frames 12..13@(7..8,2)={nearFrames}/2");
+            }
+            finally
+            {
+                foreach (Mat f in frames) f.Dispose();
+            }
+
+            // End-to-end pilot path from (12,2) to Jinhobak@(7,2)
+            HuntTraceEntry? row188500 = LoadTraceRows(Path.Combine(dir, "trace-slice.jsonl")).FirstOrDefault(r => r.Ms == 188500);
+            var pF3 = NewPilot();
+            pF3.Step(Observe(3, new(11, 2), 187500));
+            HyunggaCommand firstCmd = row188500 is not null
+                ? pF3.Step(ObserveTrace(row188500) with { LootDrops = drops0030 })
+                : pF3.Step(Observe(3, new(12, 2), 188500) with { LootDrops = drops0030 });
+            bool enteredLoot = pF3.Phase == PilotPhase.LootPickup && firstCmd.Hold == GameKey.Left
+                && firstCmd.StatusNote.Contains("X = 7, Y = 2");
+
+            TilePos simPos = new(12, 2);
+            bool steppedOnTile = false, resumed = false;
+            long simMs = 188500;
+            FloorSpec f3Spec = HyunggaMaps.GetFloor(3);
+            for (int tick = 0; tick < 20; tick++)
+            {
+                var simDrops = steppedOnTile
+                    ? Array.Empty<DetectedLoot>()
+                    : new[] { new DetectedLoot(LootKind.Jinhobak, new(7, 2), 457, 155, simPos.ManhattanTo(new(7, 2)), 530) };
+                var cmd = tick == 0 ? firstCmd : pF3.Step(Observe(3, simPos, simMs) with { LootDrops = simDrops });
+                if (cmd.PickupWithStep)
+                    pF3.RecordCompletedPickupStep(simMs + 220);
+                GameKey? mv = cmd.Hold ?? (cmd.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right ? cmd.Tap : null);
+                if (mv is GameKey dirKey && f3Spec.CanStep(simPos, dirKey))
+                {
+                    simPos = dirKey switch
+                    {
+                        GameKey.Up => new(simPos.X, simPos.Y - 1),
+                        GameKey.Down => new(simPos.X, simPos.Y + 1),
+                        GameKey.Left => new(simPos.X - 1, simPos.Y),
+                        _ => new(simPos.X + 1, simPos.Y)
+                    };
+                    if (simPos == new TilePos(7, 2) && cmd.PickupWithStep)
+                        steppedOnTile = true;
+                }
+                if (steppedOnTile && pF3.Phase == PilotPhase.HuntFloor)
+                {
+                    resumed = true;
+                    break;
+                }
+                simMs += 260;
+            }
+            Verify(enteredLoot && steppedOnTile && resumed,
+                $"F3 end-to-end 0030->(7,2) pickup flow (enter={enteredLoot}, burstStep={steppedOnTile}, resumed={resumed})");
+        }
+
+        // 2. F9 intermittent Hobak (085213/506000-521000) -> 0087 & 0089 detect Hobak@(13,11) and clear-combat pickup executes
+        {
+            string dir = Path.Combine(casesRoot, "hunt_20261206_085213", "loot-review-506000-521000");
+            using Mat img0087 = DecodeImage(Path.Combine(dir, "0087_512959ms_stuck.png"));
+            using Mat img0089 = DecodeImage(Path.Combine(dir, "0089_516742ms_stuck.png"));
+            List<DetectedLoot> drops87 = vision.DetectLootDrops(img0087, 13, 10, 9);
+            List<DetectedLoot> drops89 = vision.DetectLootDrops(img0089, 15, 9, 9);
+            bool ok87 = drops87.Any(d => d.Kind == LootKind.Hobak && d.Tile == new TilePos(13, 11));
+            bool ok89 = drops89.Any(d => d.Kind == LootKind.Hobak && d.Tile == new TilePos(13, 11));
+            Verify(ok87 && ok89,
+                $"F9 0087/0089 detect Hobak@(13,11) (87={string.Join(",", drops87.Select(d => $"{d.Kind}@{d.Tile}"))}, 89={string.Join(",", drops89.Select(d => $"{d.Kind}@{d.Tile}"))})");
+
+            // Replay trace injecting recovered drops on 512959ms & 516742ms: preserve combat priority while fighting, then pick up cleanly once clear
+            var pF9 = NewPilot();
+            HyunggaCommand? cmd512959 = null, cmd516742 = null;
+            foreach (HuntTraceEntry r in LoadTraceRows(Path.Combine(dir, "trace-slice.jsonl")))
+            {
+                HyunggaObservation obs = ObserveTrace(r);
+                if (r.Ms == 512959) obs = obs with { LootDrops = drops87 };
+                else if (r.Ms == 516742) obs = obs with { LootDrops = drops89 };
+                var c = pF9.Step(obs);
+                if (r.Ms == 512959) cmd512959 = c;
+                if (r.Ms == 516742) cmd516742 = c;
+            }
+            bool combatPreserved = cmd512959 is { Hold: not null } or { Tap: not null } && cmd516742 is not null;
+            var pF9Clear = NewPilot();
+            pF9Clear.Step(Observe(9, new(13, 9), 512600));
+            HyunggaCommand pickup9 = pF9Clear.Step(Observe(9, new(13, 10), 512959) with { LootDrops = drops87 });
+            Verify(combatPreserved && pF9Clear.Phase == PilotPhase.LootPickup && pickup9.Tap == GameKey.Down && pickup9.PickupWithStep,
+                $"F9 combat preserved + clear-field 1-tile pickup@(13,11) (combatOk={combatPreserved}, tap={pickup9.Tap}, pws={pickup9.PickupWithStep})");
+        }
+
+        // 3. F2 adjacent distinct drops (105644/708000-716000) -> Jinhobak@(18,4) and Hobak@(18,3) never merged
+        {
+            string dir = Path.Combine(casesRoot, "hunt_20261206_105644", "loot-review-708000-716000");
+            var pF2 = NewPilot();
+            HyunggaCommand? at710862 = null, at711761 = null, at712459 = null, at713580 = null;
+            foreach (HuntTraceEntry r in LoadTraceRows(Path.Combine(dir, "trace-slice.jsonl")))
+            {
+                var c = pF2.Step(ObserveTrace(r));
+                if (c.PickupWithStep) pF2.RecordCompletedPickupStep(r.Ms + 220);
+                if (r.Ms == 710862) at710862 = c;
+                else if (r.Ms == 711761) at711761 = c;
+                else if (r.Ms == 712459) at712459 = c;
+                else if (r.Ms == 713580) at713580 = c;
+            }
+            bool f2Ok = at710862?.Tap == GameKey.Comma
+                && at711761?.StatusNote.Contains("X = 18, Y = 3") == true
+                && at712459 is { Tap: GameKey.Up, PickupWithStep: true }
+                && at713580?.Tap == GameKey.Comma;
+            Verify(f2Ok,
+                $"F2 105644 adjacent drops separate (710862={at710862?.Tap}, 711761={at711761?.StatusNote}, 712459={at712459?.Tap}/pws={at712459?.PickupWithStep}, 713580={at713580?.Tap})");
+        }
+
+        // 4. Negative check (112254/0-2500): cloud skill effects must NOT trigger Jinhobak false positives
+        {
+            string dir = Path.Combine(casesRoot, "hunt_20261206_112254", "loot-review-0-2500");
+            using Mat imgStart = DecodeImage(Path.Combine(dir, "0001_129ms_start.png"));
+            List<DetectedLoot> startDrops = vision.DetectLootDrops(imgStart, 25, 15, 2);
+            List<Mat> frames = LoadNormalizedClipFrames(Path.Combine(dir, "clip.avi"));
+            try
+            {
+                int cloudFp = 0;
+                for (int fi = 0; fi < frames.Count; fi++)
+                {
+                    if (fi is 4 or 5)
+                        cloudFp += vision.DetectLootDrops(frames[fi], 25, 17, 2).Count(d => d.Kind == LootKind.Jinhobak);
+                }
+                Verify(startDrops.Count == 0 && cloudFp == 0,
+                    $"F2 112254 negative check (startDrops={startDrops.Count}, cloudJinhobakFP={cloudFp})");
+            }
+            finally
+            {
+                foreach (Mat f in frames) f.Dispose();
+            }
+        }
+
+        return failures;
+    }
+
+    private static string? TryFindRepoRoot()
+    {
+        foreach (string seed in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+        {
+            DirectoryInfo? cur = new(seed);
+            while (cur is not null)
+            {
+                if (File.Exists(Path.Combine(cur.FullName, "HyunggaHunt.csproj")))
+                    return cur.FullName;
+                cur = cur.Parent;
+            }
+        }
+        return null;
+    }
+
+    private static Mat DecodeImage(string path)
+    {
+        Mat m = Cv2.ImDecode(File.ReadAllBytes(path), ImreadModes.Color);
+        if (m.Empty())
+            throw new InvalidDataException($"이미지를 디코딩할 수 없습니다: {path}");
+        return m;
+    }
+
+    private static Dictionary<int, long> LoadClipTimestamps(string csvPath)
+    {
+        var map = new Dictionary<int, long>();
+        foreach (string line in File.ReadLines(csvPath).Skip(1))
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            string[] parts = line.Split(',');
+            if (parts.Length >= 3 && int.TryParse(parts[0], out int fi) && long.TryParse(parts[2], out long ms))
+                map[fi] = ms;
+        }
+        return map;
+    }
+
+    private static List<HuntTraceEntry> LoadTraceRows(string tracePath)
+    {
+        var rows = new List<HuntTraceEntry>();
+        foreach (string line in File.ReadLines(tracePath))
+        {
+            if (!string.IsNullOrWhiteSpace(line))
+                rows.Add(JsonSerializer.Deserialize<HuntTraceEntry>(line)!);
+        }
+        return rows;
+    }
+
+    private static List<Mat> LoadNormalizedClipFrames(string aviPath)
+    {
+        string tempAvi = Path.Combine(Path.GetTempPath(), $"hyungga-clip-{Guid.NewGuid():N}.avi");
+        File.Copy(aviPath, tempAvi, overwrite: true);
+        var result = new List<Mat>();
+        try
+        {
+            using var cap = new VideoCapture(tempAvi);
+            if (!cap.IsOpened())
+                throw new InvalidDataException($"AVI를 열 수 없습니다: {aviPath}");
+            using var raw = new Mat();
+            using var buf = new Mat();
+            while (cap.Read(raw) && !raw.Empty())
+            {
+                Mat norm = WindowLocator.Normalize1080p(raw, buf);
+                result.Add(norm.Clone());
+            }
+            return result;
+        }
+        finally
+        {
+            try { if (File.Exists(tempAvi)) File.Delete(tempAvi); } catch { }
+        }
     }
 
     private static int CheckPostCapExceptionSnapshots()

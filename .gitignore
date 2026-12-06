@@ -1,6 +1,7 @@
 bin/
 obj/
 .work/
+backups/
 recordings/
 analysis/
 /HyunggaHunt-logs/
