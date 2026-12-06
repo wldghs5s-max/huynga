@@ -116,6 +116,7 @@ static class HyunggaRunner
         log.Write("==================================================");
         log.Write($"  흉가 솔로 파밍 자동화 {(options.DryRun ? "[DRY-RUN 관찰 전용]" : "[실행 모드]")}");
         log.Write($"  설정: 마력<{options.MpThreshold:P0} 시 1+7x5 | 줍기키:{options.PickupKey} | 겹사방지:(비었음) 전용");
+        log.Write("  하단 문자형 허풍선은 직접 입력하고, 그림형 허풍선은 도토리 다람쥐를 눌러 풉니다.");
         log.Write("  F11 : 사냥 시작 / 일시정지");
         log.Write("  END : 즉시 종료 (모든 키 즉시 해제)");
         log.Write($"  기록 저장 위치 {RunFiles.Root}");
@@ -124,6 +125,8 @@ static class HyunggaRunner
 
         using var raw = new Mat();
         using var frame = new Mat();
+        using var textPuzzle = new TextPuzzleResponder();
+        using var picturePuzzle = new PicturePuzzleResponder();
         var clock = Stopwatch.StartNew();
 
         nint targetWindow = 0;
@@ -254,6 +257,91 @@ static class HyunggaRunner
                     && HyunggaVision.HasUnrenderedDungeonTiles(norm, changingDungeonFloor: mapLoc.Floor != pilot.CurrentFloor);
                 OverlayAlertKind overlayKind = vision.ClassifyLargeOverlay(norm, mapLoc.Kind, parchmentModal, dungeonTilesLoading,
                     hasCoord && pilot.WaitingForTownRender(nowMs, cx, cy));
+                if (overlayKind == OverlayAlertKind.BottomTextAntiMacro)
+                {
+                    input.StopCombatRepeat();
+                    input.ReleaseAll();
+                    TextPuzzleOutcome puzzle;
+                    try
+                    {
+                    puzzle = textPuzzle.Tick(
+                        norm,
+                        TimeSpan.FromMilliseconds(nowMs),
+                        input,
+                        () =>
+                        {
+                            if (!capturer.TryCapture(raw) || raw.Empty())
+                                return null;
+                            return WindowLocator.Normalize1080p(raw, frame);
+                        },
+                        log.Write);
+                    }
+                    catch (Exception error)
+                    {
+                        log.Write($"[허풍선] 처리 중 오류가 나서 이번 프레임은 건너뜁니다. {error.Message}");
+                        hotkeyWatcher.SleepInterruptible(40, cts.Token);
+                        continue;
+                    }
+                    if (puzzle == TextPuzzleOutcome.NeedUser)
+                    {
+                        HandlePopupAlert(
+                            norm,
+                            huntClock?.ElapsedMilliseconds ?? nowMs,
+                            cx,
+                            cy,
+                            mapLoc,
+                            "하단 문자형 허풍선 자동 입력이 받아지지 않음",
+                            input.ReleaseAll,
+                            hotkey.ForcePause,
+                            log.Write,
+                            alarm.Start,
+                            RunFiles.Clips,
+                            closeTelemetry: CloseTelemetry,
+                            alertKind: overlayKind);
+                    }
+                    hotkeyWatcher.SleepInterruptible(40, cts.Token);
+                    continue;
+                }
+                if (overlayKind == OverlayAlertKind.PictureAntiMacro)
+                {
+                    input.StopCombatRepeat();
+                    input.ReleaseAll();
+                    TextPuzzleOutcome picture;
+                    try
+                    {
+                    picture = picturePuzzle.Tick(
+                        norm,
+                        TimeSpan.FromMilliseconds(nowMs),
+                        parchmentModal,
+                        input,
+                        log.Write);
+                    }
+                    catch (Exception error)
+                    {
+                        log.Write($"[다람쥐] 처리 중 오류가 나서 이번 프레임은 건너뜁니다. {error.Message}");
+                        hotkeyWatcher.SleepInterruptible(40, cts.Token);
+                        continue;
+                    }
+                    if (picture == TextPuzzleOutcome.NeedUser)
+                    {
+                        HandlePopupAlert(
+                            norm,
+                            huntClock?.ElapsedMilliseconds ?? nowMs,
+                            cx,
+                            cy,
+                            mapLoc,
+                            "그림형 허풍선 판을 확인하지 못함",
+                            input.ReleaseAll,
+                            hotkey.ForcePause,
+                            log.Write,
+                            alarm.Start,
+                            RunFiles.Clips,
+                            closeTelemetry: CloseTelemetry,
+                            alertKind: overlayKind);
+                    }
+                    hotkeyWatcher.SleepInterruptible(picturePuzzle.WantsFastFrames ? 0 : 40, cts.Token);
+                    continue;
+                }
                 bool unknownOverlay = overlayKind != OverlayAlertKind.None;
 
                 ClickTarget? emptyClick = null;
