@@ -157,6 +157,21 @@ sealed class HyunggaPilot
         public long? UnoccludedAbsentSinceMs { get; set; }
         public long? DeferredUntilMs { get; set; }
         public string? DeferralReason { get; set; }
+        // Releases because no path reached the drop. A repeat means the map or a learned block keeps
+        // it out of reach, so the next release lasts much longer and stale dynamic blocks are not ignored.
+        public int UnreachableReleases { get; set; }
+        // Shortest walking distance seen during the chase. A detour around a wall can raise the
+        // straight-line distance while the walk still gets shorter.
+        public int BestPathDist { get; set; } = int.MaxValue;
+        public bool AdjacentRetryUsed { get; set; }
+    }
+
+    private const long RepeatedUnreachableDeferralMs = 180_000;
+
+    private long ReleaseUnreachable(LootTargetProgress progress, long baseDeferMs)
+    {
+        progress.UnreachableReleases++;
+        return progress.UnreachableReleases >= 2 ? RepeatedUnreachableDeferralMs : baseDeferMs;
     }
 
     private TilePos? activeLootTarget;
@@ -1904,10 +1919,18 @@ sealed class HyunggaPilot
                 lootLastTickMs = nowMs;
                 var effortKey = (currentFloor, targetTile);
                 long totalEffort;
-                if (curDist < activeLootBestDist)
+                // Going around a wall first moves away from the drop. Shorter remaining walk is progress too.
+                int pathNow = curDist <= 1 ? curDist
+                    : FindPathLengthBfs(here, targetTile, spec, nowMs, 32, excludedEdges: progress.DeferredEdges);
+                bool walkShortened = pathNow > 0 && pathNow < progress.BestPathDist;
+                if (pathNow > 0 && progress.BestPathDist == int.MaxValue)
+                    walkShortened = false;
+                if (pathNow > 0)
+                    progress.BestPathDist = Math.Min(progress.BestPathDist, pathNow);
+                if (curDist < activeLootBestDist || walkShortened)
                 {
-                    // Reset stagnant chase timer whenever we actively close Manhattan distance toward the drop.
-                    activeLootBestDist = curDist;
+                    // Reset stagnant chase timer whenever we actively close the distance toward the drop.
+                    activeLootBestDist = Math.Min(activeLootBestDist, curDist);
                     lootChaseWallStartMs = nowMs;
                     totalEffort = 0;
                     lootEffortMs[effortKey] = 0;
@@ -1949,7 +1972,7 @@ sealed class HyunggaPilot
                             lastFacingDir = lootMove;
                             if (lootMove is not null)
                                 return new HyunggaCommand(lootMove, null, null, false, null, $"{currentFloor}굴 {lootObj?.Kind ?? LootKind.Hobak} 우회 이동 {here}->{targetTile}");
-                            DeferLootProgress(progress, currentFloor, targetTile, nowMs, DropDeferralMs, "all_edges_unreachable");
+                            DeferLootProgress(progress, currentFloor, targetTile, nowMs, ReleaseUnreachable(progress, DropDeferralMs), "all_edges_unreachable");
                             RecordLootDiagnostic(targetTile, activeLootKind, $"{here}-{lm}->{targetTile}", null, null, "release_deferred",
                                 progress.TotalApproachAttempts, progress.EdgeFailures.GetValueOrDefault((here, lm)), "all_edges_unreachable");
                             OnLootAttemptAbandoned(nowMs);
@@ -2000,8 +2023,8 @@ sealed class HyunggaPilot
                     ResetDiscreteStepAttempt();
                     if (lootMove is not null || (!options.UseRecordedSweep && progress.DeferredEdges.Count == 0))
                         return new HyunggaCommand(lootMove, null, null, false, null, $"{currentFloor}굴 {lootObj?.Kind ?? LootKind.Hobak} 이동 {here}->{targetTile}");
-                    long unreachableDeferMs = progress.DeferredEdges.Count > 0 ? DropDeferralMs : 3500;
-                    bool countFail = progress.DeferredEdges.Count > 0;
+                    long unreachableDeferMs = ReleaseUnreachable(progress, progress.DeferredEdges.Count > 0 ? DropDeferralMs : 3500);
+                    bool countFail = progress.DeferredEdges.Count > 0 || progress.UnreachableReleases >= 2;
                     DeferLootProgress(progress, currentFloor, targetTile, nowMs, unreachableDeferMs, "all_edges_unreachable", countFailure: countFail);
                     RecordLootDiagnostic(targetTile, activeLootKind, null, null, null, "release_deferred",
                         progress.TotalApproachAttempts, 0, "all_edges_unreachable");
@@ -3087,6 +3110,19 @@ sealed class HyunggaPilot
                 distantApproachRetries.Remove(key);
                 lootBlacklistUntilMs.Remove(key);
             }
+            else if (here.ManhattanTo(drop.Tile) <= 1
+                && FindLootProgress(currentFloor, drop.Tile, drop.Kind, allowAdjacentShift: false) is { } released
+                && released.DeferralReason == "all_edges_unreachable" && released.UnreachableReleases >= 2
+                && !released.AdjacentRetryUsed && released.DeferredUntilMs is long until && nowMs < until
+                && nowMs - (until - RepeatedUnreachableDeferralMs) >= 1800
+                && (drop.Tile == here || FindPathLengthBfs(here, drop.Tile, spec, nowMs, 1) == 1))
+            {
+                // A long unreachable deferral must not hide the drop once a single step reaches it.
+                released.AdjacentRetryUsed = true;
+                released.DeferredUntilMs = null;
+                released.DeferralReason = null;
+                lootBlacklistUntilMs.Remove(key);
+            }
         }
 
         // Scrolling/projection may leave the real drop on an adjacent tile (perpendicular or forward)
@@ -3240,14 +3276,16 @@ sealed class HyunggaPilot
             LootTargetProgress? candProg = FindLootProgress(currentFloor, drop.Tile, drop.Kind);
             int maxPathDist = exitingSlow ? 2 : (drop.Kind == LootKind.Jinhobak ? 13 : 12);
             int pathDist = FindPathLengthBfs(here, drop.Tile, spec, obs.ElapsedMs, maxPathDist, excludedEdges: candProg?.DeferredEdges);
+            // A short-lived block (monster in the way) should not hide a nearby drop, but a drop we
+            // already had to release as unreachable must respect what the failed walk learned.
             if (pathDist < 0 && blockedEdgesUntilMs.Count > 0 && here.ManhattanTo(drop.Tile) <= 6
-                && (candProg is null || candProg.DeferredEdges.Count == 0))
+                && (candProg is null || (candProg.DeferredEdges.Count == 0 && candProg.UnreachableReleases == 0)))
                 pathDist = FindPathLengthBfs(here, drop.Tile, spec, obs.ElapsedMs, maxPathDist, ignoreDynamicBlocks: true);
             if (pathDist < 0 || pathDist > maxPathDist)
             {
                 if (candProg is not null && candProg.DeferredEdges.Count > 0 && candProg.DeferredUntilMs is null)
                 {
-                    DeferLootProgress(candProg, currentFloor, drop.Tile, obs.ElapsedMs, DropDeferralMs, "all_edges_unreachable");
+                    DeferLootProgress(candProg, currentFloor, drop.Tile, obs.ElapsedMs, ReleaseUnreachable(candProg, DropDeferralMs), "all_edges_unreachable");
                     RecordLootDiagnostic(drop.Tile, drop.Kind, null, null, null, "release_deferred",
                         candProg.TotalApproachAttempts, 0, "all_edges_unreachable");
                 }
@@ -3309,7 +3347,7 @@ sealed class HyunggaPilot
                 }
                 if (curProg is not null && curProg.DeferredEdges.Count > 0 && !pathStillExists)
                 {
-                    DeferLootProgress(curProg, currentFloor, cur, obs.ElapsedMs, DropDeferralMs, "all_edges_unreachable");
+                    DeferLootProgress(curProg, currentFloor, cur, obs.ElapsedMs, ReleaseUnreachable(curProg, DropDeferralMs), "all_edges_unreachable");
                     RecordLootDiagnostic(cur, activeLootKind, null, null, "occluded", "release_deferred",
                         curProg.TotalApproachAttempts, curProg.EdgeFailures.Values.DefaultIfEmpty(0).Max(), "all_edges_unreachable");
                 }

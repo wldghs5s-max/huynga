@@ -92,6 +92,8 @@ static class FarmTravelAudit
             if (!bounceOk) failures++;
         }
 
+        failures += CheckWallBlockedDropLoop();
+
         foreach (int floor in new[] { 2, 6 })
         {
             var portalPilot = NewPilot();
@@ -240,6 +242,90 @@ static class FarmTravelAudit
         }
         Console.WriteLine($"F10 persistent obstruction: ms={elapsed} recrossed={recrossed} cleared={tile.Y >= 8}");
         if (tile.Y < 8 || recrossed) failures++;
+        return failures;
+    }
+
+    // Drives the pilot through a physical world: a move succeeds only if the map allows it and
+    // `wall` (an obstruction the map does not know) does not block it.
+    private static (List<string> Trail, TilePos End) WalkWithLoot(int floor, TilePos start, DetectedLoot[] drops,
+        Func<TilePos, TilePos, bool> wall, long startMs, int ticks, int tickMs = 350, int adjacentMonsters = 0)
+    {
+        var pilot = NewPilot();
+        var spec = HyunggaMaps.GetFloor(floor);
+        var pos = start;
+        var trail = new List<string>();
+        long t = startMs;
+        for (int i = 0; i < ticks; i++, t += tickMs)
+        {
+            var cmd = pilot.Step(Observe(floor, pos, t) with { LootDrops = drops, AdjacentMonsters = adjacentMonsters });
+            trail.Add($"{t} ({pos.X},{pos.Y}) {cmd.Hold}/{cmd.Tap} {cmd.StatusNote}");
+            if (cmd.TrackStepAttempt)
+                pilot.RecordCompletedPickupStep(t + 230);
+            if (cmd.PauseAndAlert)
+                break;
+            GameKey? dir = cmd.Hold ?? cmd.Tap;
+            if (dir is not (GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right))
+                continue;
+            TilePos next = dir switch
+            {
+                GameKey.Up => new(pos.X, pos.Y - 1), GameKey.Down => new(pos.X, pos.Y + 1),
+                GameKey.Left => new(pos.X - 1, pos.Y), _ => new(pos.X + 1, pos.Y)
+            };
+            if (spec.CanStep(pos, dir.Value, allowExitPortal: true) && !wall(pos, next))
+                pos = next;
+        }
+        return (trail, pos);
+    }
+
+    private static int CountChaseEpisodes(List<string> trail, string tileText)
+    {
+        int episodes = 0;
+        bool inChase = false;
+        foreach (string line in trail)
+        {
+            bool chasing = line.Contains(tileText) && (line.Contains("Hobak") || line.Contains("Jinhobak"));
+            if (chasing && !inChase) episodes++;
+            inChase = chasing;
+        }
+        return episodes;
+    }
+
+    private static int CheckWallBlockedDropLoop()
+    {
+        int failures = 0;
+        bool verbose = Environment.GetEnvironmentVariable("HYUNGGA_AUDIT_VERBOSE") == "1";
+
+        // 2026-12-08 234900 697612..716474ms and 000104 8873ms: an area spell killed ghosts beyond F9's south
+        // wall. J(8,21) lay in the west strip under the wall, which no session ever entered ((12,21)->Left 0/19,
+        // ->Down 0/24). The pilot walked to (12,21), pushed into the wall and re-chased every ~7 s.
+        {
+            var jin = new DetectedLoot(LootKind.Jinhobak, new(8, 21), 515, 702, 5, 1105);
+            var hob = new DetectedLoot(LootKind.Hobak, new(9, 20), 560, 650, 5, 400);
+            var (trail, end) = WalkWithLoot(9, new(13, 16), [jin, hob], (_, _) => false, 8_000, 60);
+            int chases = CountChaseEpisodes(trail, "X = 8, Y = 21 }") + CountChaseEpisodes(trail, "X = 9, Y = 20 }");
+            bool ok = chases == 0;
+            Console.WriteLine($"1209 F9 south-strip drop beyond wall: chases={chases} end=({end.X},{end.Y}) pass={ok}");
+            if (!ok || verbose)
+                Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail.Take(30)));
+            if (!ok) failures++;
+        }
+
+        // Guard for the same failure where the map is wrong elsewhere. Obstructions the map does not know keep
+        // the character in a pocket of F9's west room ((5,16)..(5,17)) next to ghosts, and H(5,18) stays one
+        // tile away for 40 s. It may be chased at most twice. (This synthetic pocket does not reproduce the
+        // 3.5 s re-chase of 234900 on the old pilot; the F9 strip check above does fail on the old map.)
+        {
+            var drop = new DetectedLoot(LootKind.Hobak, new(5, 18), 400, 540, 3, 420);
+            static bool Inside(TilePos p) => p.X == 5 && p.Y is >= 16 and <= 17;
+            bool Barrier(TilePos from, TilePos to) => Inside(from) && !Inside(to);
+            var (trail, end) = WalkWithLoot(9, new(5, 16), [drop], Barrier, 8_000, 115, adjacentMonsters: 1);
+            int chases = CountChaseEpisodes(trail, "X = 5, Y = 18 }");
+            bool ok = chases is >= 1 and <= 2;
+            Console.WriteLine($"1209 unknown barrier drop re-chase: chases={chases} ticks={trail.Count} end=({end.X},{end.Y}) pass={ok}");
+            if (!ok || verbose)
+                Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail));
+            if (!ok) failures++;
+        }
         return failures;
     }
 
