@@ -76,6 +76,7 @@ sealed class HyunggaPilot
     private readonly Dictionary<TilePos, long> clusterBlacklistUntilMs = new();
 
     private long? coordLostSinceMs;
+    private long? mapSyncLostSinceMs;
     private int currentFloor;
     private int waypointIndex;
     private TilePos? prevCoord;
@@ -119,6 +120,10 @@ sealed class HyunggaPilot
     private const int MaxBurstStepsPerDrop = 2;
     private const long PendingLandingWaitMs = 280;
     private const long DropDeferralMs = 20_000;
+    // 2026-12-08 sub-PC inventory counts: a comma 300-499 ms after the one-tile step key was taken
+    // 84-88% of the time, 500-599 ms 92%, and 600 ms or later 100% (51/51).
+    private const long LandingCommaSettleMs = 600;
+    private const long MapSyncAlertMs = 8_000;
 
     private sealed class PendingPickupStepState
     {
@@ -211,9 +216,11 @@ sealed class HyunggaPilot
     private long f10OvershootSettleUntilMs;
     private long? f10SideExitTapAtMs;
     private GameKey? lastCmdHold;
+    private int consecutiveSameHoldTicks;
     private long lastMoveCmdMs = -10000;
     private TilePos? lootSingleStepFromTile;
     private long lootSingleStepMs;
+    private long? lootSingleStepSentMs;
     private TilePos? discreteAttemptTile;
     private GameKey? discreteAttemptDir;
     private long discreteAttemptSinceMs;
@@ -303,6 +310,7 @@ sealed class HyunggaPilot
     {
         priorDropFrame = null;
         coordLostSinceMs = null;
+        mapSyncLostSinceMs = null;
         currentFloor = 0;
         waypointIndex = 0;
         prevCoord = null;
@@ -379,9 +387,11 @@ sealed class HyunggaPilot
         f10OvershootSettleUntilMs = 0;
         f10SideExitTapAtMs = null;
         lastCmdHold = null;
+        consecutiveSameHoldTicks = 0;
         lastMoveCmdMs = -10000;
         lootSingleStepFromTile = null;
         lootSingleStepMs = 0;
+        lootSingleStepSentMs = null;
         discreteAttemptTile = null;
         discreteAttemptDir = null;
         discreteAttemptSinceMs = 0;
@@ -474,6 +484,8 @@ sealed class HyunggaPilot
         {
             pending.KeySequenceSent = sent;
             pending.SentAtMs = elapsedMs;
+            if (sent)
+                lootSingleStepSentMs = elapsedMs;
             LootTargetProgress? progress = FindLootProgress(pending.Floor, pending.TargetTile, pending.Kind);
             RecordLootDiagnostic(
                 pending.TargetTile,
@@ -481,13 +493,11 @@ sealed class HyunggaPilot
                 $"{pending.FromTile}-{pending.Direction}->{pending.TargetTile}",
                 sent ? "sent" : "send_failed",
                 "awaiting_next_frame",
-                LastLootDiagnostic?.TargetDecision ?? "approach_burst",
+                LastLootDiagnostic?.TargetDecision ?? "approach_step",
                 progress?.TotalApproachAttempts ?? 1,
                 progress?.EdgeFailures.GetValueOrDefault((pending.FromTile, pending.Direction)) ?? 0,
                 progress?.DeferralReason);
         }
-        if (sent)
-            PickupsAttempted++;
     }
 
     public HyunggaCommand Step(in HyunggaObservation observed)
@@ -549,7 +559,9 @@ sealed class HyunggaPilot
             if (movement is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right)
             {
                 FloorSpec floor = GetFloorSpec(currentFloor);
-                bool ordinary = !command.PickupWithStep && command.Click is null
+                bool ordinary = !command.PickupWithStep
+                    && !(Phase == PilotPhase.LootPickup && command.TrackStepAttempt)
+                    && command.Click is null
                     && (command.Tap is null || command.Tap == movement)
                     && waypointIndex < floor.ExitApproachIndex && !f10NeedsSouthClearance;
                 bool sameObservedTile = lastRecordedMove is { } last
@@ -563,7 +575,7 @@ sealed class HyunggaPilot
                     && !floor.CanStep(StepTile(from, prior.Direction), movement.Value))
                 {
                     waitedForWallSample = true;
-                    command = command with { Hold = null, Tap = null, StatusNote = command.StatusNote + " · 벽 앞 좌표 확인" };
+                    command = command with { Hold = null, Tap = null, TrackStepAttempt = false, StatusNote = command.StatusNote + " · 벽 앞 좌표 확인" };
                 }
                 else
                     lastRecordedMove = (currentFloor, from, movement.Value, obs.ElapsedMs);
@@ -578,6 +590,7 @@ sealed class HyunggaPilot
         consecutiveHoldSamples = lastSteerFrom is null ? 0 :
             lastSteerFrom == priorSteerFrom && command.Hold == priorSteerDir && command.Hold == lastCmdHold
                 ? consecutiveHoldSamples + 1 : 1;
+        consecutiveSameHoldTicks = command.Hold is null ? 0 : (command.Hold == lastCmdHold ? consecutiveSameHoldTicks + 1 : 1);
         lastCmdHold = command.Hold;
         if (command.Hold is not null
             || command.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right)
@@ -668,7 +681,19 @@ sealed class HyunggaPilot
         // Title and coordinates can update on different frames.
         bool townCoordinates = here.X >= 50 || here.Y >= 50;
         if (obs.Location.Kind == MapKind.Unknown || (obs.Location.Kind == MapKind.Town) != townCoordinates)
+        {
+            // 2026-12-08 011329/005912: a Windows logoff notice took focus, the inactive game dimmed its
+            // title, and the hunt waited here silently for 10 minutes. Normal play never waits here.
+            mapSyncLostSinceMs ??= obs.ElapsedMs;
+            if (obs.ElapsedMs - mapSyncLostSinceMs.Value >= MapSyncAlertMs)
+            {
+                Phase = PilotPhase.Paused;
+                return new HyunggaCommand(null, null, null, true,
+                    $"맵 제목 {MapSyncAlertMs / 1000}초 이상 미인식(게임 창 비활성·가림)", "긴급정지: 맵 제목 미인식");
+            }
             return new(null, null, null, false, null, "맵 제목·좌표 동기화 대기");
+        }
+        mapSyncLostSinceMs = null;
 
         bool inTown = obs.Location.Kind == MapKind.Town;
         if (inTown)
@@ -892,9 +917,9 @@ sealed class HyunggaPilot
         bool pendingLandingComma = pendingPickupStep is { KeySequenceSent: true } pendingLanding
             && pendingLanding.Floor == currentFloor && pendingLanding.TargetTile == here
             && obs.LootDrops.Any(d => d.Tile == here && d.Kind == pendingLanding.Kind);
-        bool landingPickupDue = (pendingLandingComma || (activeLootTarget == here && !lootTappedOnTile && lootPickupAttempts == 1
+        bool landingPickupDue = (pendingLandingComma || (activeLootTarget == here && !lootTappedOnTile && lootPickupAttempts == 0
             && lootSingleStepFromTile is TilePos from && from.ManhattanTo(here) == 1
-            && now - lootSingleStepMs is >= 0 and <= 700)) && obs.HpRatio >= .55;
+            && now - lootSingleStepMs is >= 0 and <= LandingCommaSettleMs + 300)) && obs.HpRatio >= .55;
         if (!landingPickupDue && TrySustain(obs, here) is HyunggaCommand sustain)
         {
             if (sustain.Hold is null)
@@ -959,27 +984,19 @@ sealed class HyunggaPilot
         bool dropAtHere = obs.LootDrops.Any(d => d.Tile == here && d.Kind == activeLootKind);
         if (activeLootTarget == here && lootArrivedTile == here && dropAtHere)
             lootSeenAtArrival = true;
-        bool checkingPickup = activeLootTarget == here && lootTappedOnTile && !dropAtHere;
-        // A completed key sequence does not prove the game accepted its landing comma.
-        // Check the first actual landing observation before deferring or changing targets.
-        if (completedBurstTarget == here && activeLootTarget == here && lootTappedOnTile)
+        if (activeLootTarget == here && lootTappedOnTile && !dropAtHere
+            && obs.LootDrops.FirstOrDefault(d => d.Tile == here && d.Kind != activeLootKind) is var revealed
+            && revealed != default)
         {
-            if (dropAtHere && obs.LootDrops.Any(d => d.Tile == here && d.Kind == activeLootKind)
-                && retriedBurstDrops.Add((here, activeLootKind)))
-            {
-                completedBurstTarget = null;
-                lootSeenAtArrival = true;
-                lootArrivedTile = here;
-                lootAbsentSinceMs = null;
-                lootPickupReviewAtMs = now + 250;
-                PickupsAttempted++;
-                return new(null, options.PickupKey, null, false, null, "착지 후 발밑 잔존 드랍 재수거");
-            }
-            if (checkingPickup && now < lootPickupReviewAtMs
-                && obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile.ManhattanTo(here) == 1
-                    && !prePickupDistinctAdjacentDrops.Contains(d.Tile)))
-                return new(null, null, null, false, null, "착지 후 드랍 좌표 확인");
+            activeLootKind = revealed.Kind;
+            lootPickupAttempts = 0;
+            lootTappedOnTile = false;
+            lootSeenAtArrival = true;
+            lootAbsentSinceMs = null;
+            completedBurstTarget = null;
+            prePickupDistinctAdjacentDrops.Clear();
         }
+        bool checkingPickup = activeLootTarget == here && lootTappedOnTile && !dropAtHere;
         if (checkingPickup)
         {
             DetectedLoot? shiftedAdjacent = null;
@@ -1051,7 +1068,17 @@ sealed class HyunggaPilot
         bool pickupConfirmed = checkingPickup && lootAbsentSinceMs is long absentSince && now - absentSince >= 420;
         // Review disappearance while following the next target. A sprite hidden for the
         // entire landing is unconfirmed and must never be added to the confirmed count.
-        bool slideFinished = checkingPickup && lootPickupAttempts >= 2;
+        bool slideFinished = checkingPickup && completedBurstTarget == here && now >= lootPickupReviewAtMs;
+        if (lootTappedOnTile && activeLootTarget is TilePos tapped && here != tapped && lootArrivedTile == tapped)
+        {
+            slideReviews.Add(new SlideReview(tapped, activeLootKind, now, new(prePickupDistinctAdjacentDrops), lootSeenAtArrival)
+                { CompletedBurst = true });
+            BlacklistLoot(currentFloor, tapped, now + 1800, countFailure: false);
+            activeLootTarget = null;
+            completedBurstTarget = null;
+            lootTappedOnTile = false;
+            lootArrivedTile = null;
+        }
         bool reviewedSlide = false;
         for (int i = slideReviews.Count - 1; i >= 0; i--)
         {
@@ -1074,8 +1101,8 @@ sealed class HyunggaPilot
             }
             if (reappeared != default)
             {
-                if (review.CompletedBurst && reappeared.Tile == review.Tile
-                    && here.ManhattanTo(review.Tile) <= 1
+                if (review.CompletedBurst && !review.SeenAtArrival && reappeared.Tile == review.Tile
+                    && here.ManhattanTo(review.Tile) == 1
                     && lastLootFrame is { } previousFrame && previousFrame.Floor == currentFloor
                     && now - previousFrame.Ms is > 0 and <= 550
                     && previousFrame.Drops.Any(d => d.Kind == review.Kind && d.Tile == review.Tile)
@@ -1266,8 +1293,10 @@ sealed class HyunggaPilot
         floorEnteredMs = nowMs;
         lowMonstersSinceMs = null;
         lastDashMs = nowMs - 2500;
+        consecutiveSameHoldTicks = 0;
         lootSingleStepFromTile = null;
         lootSingleStepMs = 0;
+        lootSingleStepSentMs = null;
         discreteAttemptTile = null;
         discreteAttemptDir = null;
         discreteAttemptSinceMs = 0;
@@ -1771,7 +1800,7 @@ sealed class HyunggaPilot
                 {
                     lootArrivedTile = here;
                     lootSeenAtArrival = false;
-                    if (lootPickupAttempts == 0)
+                    if (lootSingleStepFromTile is null || nowMs - lootSingleStepMs > 1200)
                         prePickupDistinctAdjacentDrops.Clear();
                     if (lastLootFrame is { } before && before.Floor == currentFloor && nowMs - before.Ms <= 550
                         && before.Drops.Any(d => d.Kind == activeLootKind && d.Tile == here))
@@ -1818,31 +1847,39 @@ sealed class HyunggaPilot
                     prePickupDistinctAdjacentDrops.Clear();
                     return new(null, null, null, false, null, stillVisible ? "줍기 후 드랍 잔존·해당 칸 유예" : "줍기 종료·수거 미확인");
                 }
+                // Never fire Comma while consecutive directional Hold ticks are active; brake for 1 tick so the sprite stops on the tile.
+                if (lastCmdHold is not null && consecutiveSameHoldTicks >= 2)
+                    return new(null, null, null, false, null, $"{currentFloor}굴 줍기 정지 확인 {here}");
                 // The coordinate HUD can arrive before the character finishes the last tile.
-                // Spend the landing comma when the visible sprite catches up (or the drop goes underfoot).
-                if (lootPickupAttempts == 1 && nowMs - lootSingleStepMs is >= 0 and < 550
-                    && lootSingleStepFromTile is TilePos source && source.ManhattanTo(here) == 1
-                    && obs.ObservedFoot is { } foot)
+                // Wait for the walk animation to settle across all axes (and check visible foot progress when available).
+                if (nowMs - lootSingleStepMs is >= 0 and < LandingCommaSettleMs + 300
+                    && lootSingleStepFromTile is TilePos source && source.ManhattanTo(here) == 1)
                 {
-                    int sx = here.X - source.X, sy = here.Y - source.Y;
-                    bool fixedAxis = sx != 0
-                        ? spec.MaxX <= 24 || here.X <= 12 || here.X >= spec.MaxX - 12
-                        : spec.MaxY <= 14 || here.Y <= 7 || here.Y >= spec.MaxY - 7;
-                    if (fixedAxis && !obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile == here))
+                    if (lootSingleStepSentMs.HasValue && nowMs - lootSingleStepMs < LandingCommaSettleMs)
+                        return new(null, null, null, false, null, $"{currentFloor}굴 줍기 발 위치 확인 {here}");
+                    if (obs.ObservedFoot is { } foot)
                     {
-                        var center = HyunggaVision.ComputeExactPlayerFoot(currentFloor, here.X, here.Y);
-                        int remaining = (center.X - foot.X) * sx + (center.Y - foot.Y) * sy;
-                        if (remaining is >= 27 and <= 78)
-                            return new(null, null, null, false, null, $"{currentFloor}굴 줍기 발 위치 확인 {here}");
-                    }
-                    foreach (var drop in obs.LootDrops)
-                    {
-                        if (drop.Tile != here || drop.Kind != activeLootKind) continue;
-                        int dx = drop.PixelX - foot.X, dy = drop.PixelY - foot.Y;
-                        if (dx * sx + dy * sy is >= 30 and <= 77 && Math.Abs(dx * sy - dy * sx) <= 23)
-                            return new(null, null, null, false, null, $"{currentFloor}굴 줍기 발 위치 확인 {here}");
+                        int sx = here.X - source.X, sy = here.Y - source.Y;
+                        bool fixedAxis = sx != 0
+                            ? spec.MaxX <= 24 || here.X <= 12 || here.X >= spec.MaxX - 12
+                            : spec.MaxY <= 14 || here.Y <= 7 || here.Y >= spec.MaxY - 7;
+                        if (fixedAxis && !obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile == here))
+                        {
+                            var center = HyunggaVision.ComputeExactPlayerFoot(currentFloor, here.X, here.Y);
+                            int remaining = (center.X - foot.X) * sx + (center.Y - foot.Y) * sy;
+                            if (remaining is >= 14 and <= 78)
+                                return new(null, null, null, false, null, $"{currentFloor}굴 줍기 발 위치 확인 {here}");
+                        }
+                        foreach (var drop in obs.LootDrops)
+                        {
+                            if (drop.Tile != here || drop.Kind != activeLootKind) continue;
+                            int dx = drop.PixelX - foot.X, dy = drop.PixelY - foot.Y;
+                            if (dx * sx + dy * sy is >= 16 and <= 77 && Math.Abs(dx * sy - dy * sx) <= 23)
+                                return new(null, null, null, false, null, $"{currentFloor}굴 줍기 발 위치 확인 {here}");
+                        }
                     }
                 }
+                completedBurstTarget = lootSingleStepFromTile is TilePos origin && origin.ManhattanTo(here) == 1 && nowMs - lootSingleStepMs <= 1200 ? here : null;
                 lootTappedOnTile = true;
                 lootPickupAttempts++;
                 var tapProg = GetOrCreateLootProgress(currentFloor, targetTile, activeLootKind, nowMs, obs.LootDrops);
@@ -1854,7 +1891,7 @@ sealed class HyunggaPilot
                 postLootMoveSuppressUntilMs = lootPickupAttempts == 2 ? 0 : nowMs + 160;
                 lootAbsentSinceMs = null;
                 PickupsAttempted++;
-                return new HyunggaCommand(null, options.PickupKey, null, false, null, $"{currentFloor}굴 줍기({lootObj?.Kind}) {here}");
+                return new HyunggaCommand(null, options.PickupKey, null, false, null, $"{currentFloor}굴 줍기({lootObj?.Kind}) {here}", TapDurationMs: 45);
             }
             else
             {
@@ -1928,21 +1965,15 @@ sealed class HyunggaPilot
                             return new(null, null, null, false, null, $"{currentFloor}굴 줍기 접근 좌표 확인 {here}");
                         lootSingleStepFromTile = here;
                         lootSingleStepMs = nowMs;
+                        lootSingleStepSentMs = null;
                         int curEdgeFailures = progress.EdgeFailures.GetValueOrDefault((here, lm));
-                        bool pickupWithStep = curEdgeFailures == 0 && lootPickupAttempts == 0
-                            && progress.BurstStepsSent < MaxBurstStepsPerDrop && StepTile(here, lm) == targetTile;
                         progress.TotalApproachAttempts++;
                         progress.LastAttemptMs = nowMs;
-                        if (pickupWithStep)
-                        {
-                            prePickupDistinctAdjacentDrops.Clear();
-                            if (obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile == targetTile))
-                                foreach (var other in obs.LootDrops)
-                                    if (other.Kind == activeLootKind && other.Tile.ManhattanTo(targetTile) == 1)
-                                        prePickupDistinctAdjacentDrops.Add(other.Tile);
-                            lootPickupAttempts++;
-                            progress.BurstStepsSent++;
-                        }
+                        prePickupDistinctAdjacentDrops.Clear();
+                        if (obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile == targetTile))
+                            foreach (var other in obs.LootDrops)
+                                if (other.Kind == activeLootKind && other.Tile.ManhattanTo(targetTile) == 1)
+                                    prePickupDistinctAdjacentDrops.Add(other.Tile);
                         pendingPickupStep = new PendingPickupStepState
                         {
                             Floor = currentFloor,
@@ -1951,7 +1982,7 @@ sealed class HyunggaPilot
                             Kind = activeLootKind,
                             Direction = lm,
                             CommandMs = nowMs,
-                            IsPlainStepRetry = !pickupWithStep
+                            IsPlainStepRetry = true
                         };
                         RecordLootDiagnostic(
                             targetTile,
@@ -1959,12 +1990,12 @@ sealed class HyunggaPilot
                             $"{here}-{lm}->{targetTile}",
                             "pending",
                             null,
-                            pickupWithStep ? "approach_burst" : "retry_step",
+                            "approach_step",
                             progress.TotalApproachAttempts,
                             curEdgeFailures,
                             progress.DeferralReason);
                         return new HyunggaCommand(null, lm, null, false, null, $"{currentFloor}굴 {lootObj?.Kind ?? LootKind.Hobak} 1칸 접근({lm}) {here}->{targetTile}",
-                            TapDurationMs: 60, PickupWithStep: pickupWithStep, TrackStepAttempt: true);
+                            TapDurationMs: 85, TrackStepAttempt: true);
                     }
                     ResetDiscreteStepAttempt();
                     if (lootMove is not null || (!options.UseRecordedSweep && progress.DeferredEdges.Count == 0))
@@ -3060,7 +3091,7 @@ sealed class HyunggaPilot
 
         // Scrolling/projection may leave the real drop on an adjacent tile (perpendicular or forward)
         // upon arrival while the targeted tile itself is empty. Correct once before spending Comma in empty air.
-        if (activeLootTarget == here && !lootArrivalCorrected && lootPickupAttempts == 1 && !lootTappedOnTile && !lootSeenAtArrival
+        if (activeLootTarget == here && !lootArrivalCorrected && lootPickupAttempts == 0 && !lootTappedOnTile && !lootSeenAtArrival
             && lootSingleStepFromTile is TilePos source && source.ManhattanTo(here) == 1
             && nowMs - lootSingleStepMs is >= 0 and <= 700 && obs.ObservedFoot is { } foot
             && lastLootFrame is { } previous && previous.Floor == currentFloor && nowMs - previous.Ms is > 0 and <= 550
@@ -3254,7 +3285,8 @@ sealed class HyunggaPilot
             {
                 LootTargetProgress? curProg = FindLootProgress(currentFloor, cur, activeLootKind);
                 bool progNotDeferred = curProg is null || (curProg.DeferredUntilMs is null && curProg.TotalFailedLandings < MaxTotalApproachFailures);
-                bool withinOcclusionGrace = obs.ElapsedMs - lootLastSeenMs <= (here == cur ? 1800 : 1200)
+                bool activelyClosing = lootChaseWallStartMs > 0 && obs.ElapsedMs - lootChaseWallStartMs <= 1200 && here.ManhattanTo(cur) <= 6;
+                bool withinOcclusionGrace = obs.ElapsedMs - lootLastSeenMs <= (here == cur ? 1800 : activelyClosing ? 2400 : 1200)
                     || (here.X == cur.X && here.Y == cur.Y + 1 && obs.ElapsedMs - lootLastSeenMs <= 2600)
                     || (curProg is { DeferredEdges.Count: > 0 } && here.ManhattanTo(cur) <= 4 && obs.ElapsedMs - curProg.LastAttemptMs <= 2600);
                 bool pathStillExists = curProg is null || curProg.DeferredEdges.Count == 0
@@ -3390,7 +3422,13 @@ sealed class HyunggaPilot
                 {
                     lootShiftStreak = lootShiftCandidate == best.Value.Tile ? lootShiftStreak + 1 : 1;
                     lootShiftCandidate = best.Value.Tile;
-                    if (lootShiftStreak >= 2)
+                    bool correctedAfterScroll = nonScrollShift && playerMoved
+                        && ox * stepDx + oy * stepDy < 0
+                        && trackedLootSight is { } prior && prior.Drop.Kind == next.Kind
+                        && prior.Drop.Tile == existing && obs.ElapsedMs - prior.SeenMs is > 0 and <= 550
+                        && Math.Abs(next.PixelX - prior.Drop.PixelX + stepDx * 54) <= 12
+                        && Math.Abs(next.PixelY - prior.Drop.PixelY + stepDy * 54) <= 12;
+                    if (lootShiftStreak >= 2 || correctedAfterScroll)
                     {
                         if (existingSeen || next.Kind != activeLootKind)
                             lootPickupAttempts = 0;
@@ -3607,25 +3645,9 @@ sealed class HyunggaPilot
         {
             pendingPickupStep = null;
             progress.LastAttemptMs = now;
-            if (pending.KeySequenceSent)
-            {
-                completedBurstTarget = pending.TargetTile;
-                activeLootTarget = pending.TargetTile;
-                activeLootKind = pending.Kind;
-                lootPickupAttempts = 2;
-                lootTappedOnTile = true;
-                lootPickupReviewAtMs = (pending.SentAtMs ?? now) + 250;
-                RecordLootDiagnostic(pending.TargetTile, pending.Kind, edgeLabel, "sent", "landed",
-                    "completed_burst_landed", progress.TotalApproachAttempts, edgeFailCount, progress.DeferralReason);
-            }
-            else
-            {
-                activeLootTarget = pending.TargetTile;
-                activeLootKind = pending.Kind;
-                RecordLootDiagnostic(pending.TargetTile, pending.Kind, edgeLabel,
-                    pending.SentAtMs.HasValue ? "send_failed" : "untracked_step", "landed",
-                    "landed_without_burst", progress.TotalApproachAttempts, edgeFailCount, progress.DeferralReason);
-            }
+            activeLootTarget = pending.TargetTile;
+            activeLootKind = pending.Kind;
+            RecordLootDiagnostic(pending.TargetTile, pending.Kind, edgeLabel, pending.KeySequenceSent ? "sent" : "observed", "landed", "landed_before_pickup", progress.TotalApproachAttempts, edgeFailCount, progress.DeferralReason);
             return null;
         }
 

@@ -1712,7 +1712,7 @@ static class HyunggaStressTest
                 TilePos obsTile = tick == 2 ? new(16, 14) : new(16, 15); // 1-tick scroll shift
                 IReadOnlyList<DetectedLoot> drops = pickedJinhobak ? [] : [new DetectedLoot(LootKind.Jinhobak, obsTile, 780, 460, Math.Abs(16 - lx) + Math.Abs(15 - ly), 340)];
                 var cmd = lp.Step(new HyunggaObservation(t, true, lx, ly, 1.0, 0.9, new(MapKind.DungeonFloor, 7, 1.0), false, null, "", drops, 0, false));
-                if (lx == 15 && ly == 15 && cmd.PickupWithStep && cmd.Tap == GameKey.Right) usedMovePickup = true;
+                if (lx == 15 && ly == 15 && cmd.TrackStepAttempt && !cmd.PickupWithStep && cmd.Tap == GameKey.Right) usedMovePickup = true;
                 if (lx == 16 && ly == 15 && !pickedJinhobak && cmd.Tap != GameKey.Comma) hadSettleBeforeComma = true;
                 if (cmd.Tap == GameKey.Comma && lx == 16 && ly == 15) { commas++; pickedJinhobak = true; }
                 GameKey? mv = cmd.Hold ?? (cmd.Tap is GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right ? cmd.Tap : null);
@@ -2031,7 +2031,7 @@ static class HyunggaStressTest
         var approachPilot = new HyunggaPilot(options);
         approachPilot.Step(At(0, 1, 14, pair));
         var pass = approachPilot.Step(At(350, 1, 14, pair) with { LootDrops = [passingPickup] });
-        Check(pass.PickupWithStep && pass.Tap == GameKey.Right, $"one-step drop during distant pursuit: {pass.StatusNote}");
+        Check(pass.TrackStepAttempt && !pass.PickupWithStep && pass.Tap == GameKey.Right, $"one-step drop during distant pursuit: {pass.StatusNote}");
         var afterArrival = approachPilot.Step(At(700, 2, 14, pair) with { LootDrops = [passingPickup] });
         var onDrop = approachPilot.Step(At(1050, 2, 14, pair) with { LootDrops = [passingPickup] });
         Check(afterArrival.Tap == GameKey.Comma && onDrop.Tap != GameKey.Comma, $"complete the pickup: {onDrop.StatusNote}");
@@ -2169,7 +2169,7 @@ static class HyunggaStressTest
         var p4Farther = new HyunggaPilot(options);
         var fartherPurple = purple with { Tile = new(10, 13), PixelX = 623, PixelY = 324, DistanceTiles = 2 };
         var closer = p4Farther.Step(At(1000, 4, 12, 13, [], [fartherPurple, normal]));
-        Check(closer is { Tap: GameKey.Left, PickupWithStep: true }, $"가까운 일반 호박도 수거 ({closer.StatusNote})");
+        Check(closer is { Tap: GameKey.Left, TrackStepAttempt: true, PickupWithStep: false }, $"가까운 일반 호박도 수거 ({closer.StatusNote})");
 
         var p8 = new HyunggaPilot(options);
         p8.Step(At(1000, 8, 19, 16, []));
@@ -2276,7 +2276,7 @@ static class HyunggaStressTest
         HyunggaCommand settling = pilot.Step(At(1605, 11));
         HyunggaCommand onTile = pilot.Step(At(1890, 11));
         HyunggaCommand unconfirmed = pilot.Step(At(2190, 11));
-        Check(approach is { Tap: GameKey.Left, PickupWithStep: true }
+        Check(approach is { Tap: GameKey.Left, TrackStepAttempt: true, PickupWithStep: false }
             && movementRetry is { Tap: GameKey.Left, PickupWithStep: false }
             && settling is { Tap: GameKey.Comma, PickupWithStep: false } && onTile.Tap != GameKey.Comma
             && onTile.StatusNote.Contains("수거 미확인") && (onTile.Hold ?? onTile.Tap) is not null && !unconfirmed.StatusNote.Contains("소실 확인"), "one pickup on approach and one on arrival even when the move is retried");
@@ -2616,7 +2616,7 @@ static class HyunggaStressTest
                 TilePos obsTile = tick == 1 ? new(16, 14) : new(16, 15);
                 var d = f7Picked ? Array.Empty<DetectedLoot>() : [new DetectedLoot(LootKind.Jinhobak, obsTile, 780, 460, Math.Abs(16 - f7x) + Math.Abs(15 - f7y), 320)];
                 var c = f7Pilot.Step(Obs(t, 7, f7x, f7y, d));
-                if (f7x == 15 && f7y == 15 && c.PickupWithStep && c.Tap == GameKey.Right) f7MovePickup = true;
+                if (f7x == 15 && f7y == 15 && c.TrackStepAttempt && !c.PickupWithStep && c.Tap == GameKey.Right) f7MovePickup = true;
                 if (f7x == 16 && f7y == 15 && !f7Picked && c.Tap != GameKey.Comma) f7Settle = true;
                 if (f7x == 16 && f7y == 15 && c.Tap == GameKey.Comma) f7Picked = true;
                 if (c.StatusNote.Contains("소실 확인")) { f7Confirmed = true; break; }
@@ -2912,7 +2912,7 @@ static class HyunggaStressTest
             p.Step(Obs(43512, 5, 2, 22, [new(LootKind.Hobak, new(2, 22), 298, 429, 0, 419)]));
             p.Step(Obs(43973, 5, 2, 22, []));
             var at44195 = p.Step(Obs(44195, 5, 2, 22, [new(LootKind.Hobak, new(2, 23), 298, 486, 1, 420)]));
-            Check(approach.PickupWithStep && comma1.Tap == GameKey.Comma
+            Check(approach.TrackStepAttempt && !approach.PickupWithStep && comma1.Tap == GameKey.Comma
                 && !at44195.StatusNote.Contains("드랍 소실 확인")
                 && p.Phase == PilotPhase.HuntFloor && p.LootBlacklistsTriggered == 1
                 && at44195.Tap != GameKey.Comma && !at44195.PickupWithStep,
@@ -3714,7 +3714,7 @@ static class HyunggaStressTest
                 var approach = pilot.Step(MakeObs(100, 3, source.X, source.Y, [new(LootKind.Hobak, new(9,23), 568,486,1,420)]));
                 var premature = pilot.Step(MakeObs(300, 3, 9,23,scan.Loot) with { ObservedFoot = foot });
                 var landed = pilot.Step(MakeObs(460, 3, 9,23,[]));
-                Check(approach.PickupWithStep && approach.Tap == expectedDirection && foot.HasValue
+                Check(approach.TrackStepAttempt && !approach.PickupWithStep && approach.Tap == expectedDirection && foot.HasValue
                     && premature.Tap == null && premature.StatusNote.Contains("발 위치") && landed.Tap == GameKey.Comma,
                     $"152537 {file} HUD 선행 시 착지 Comma 보존 ({foot}, {premature.StatusNote}, {landed.Tap})");
             }
@@ -3743,7 +3743,7 @@ static class HyunggaStressTest
                 }
                 if (leftTile && lx <= 6) break;
             }
-            Check(pws3a == 1 && comma3a == 1 && keys3a == 2 && reapp3a == 0 && vanished3a == 0,
+            Check(pws3a == 0 && comma3a == 1 && keys3a == 1 && reapp3a == 0 && vanished3a == 0,
                 $"152537 F3 (9,23) 2타 수명·재접근0·허위소실0 (시도={keys3a}, pws={pws3a}, comma={comma3a}, 재접근={reapp3a}, 소실={vanished3a})");
             Console.WriteLine($"  [P1a 152537 (9,23)] Before: 5회 접근+5회 착지Comma | After: 시도=1(2타) 실행된키=Comma+{pws3a}겹침+{comma3a}착지 관측된소실={vanished3a} 확인된인벤증가=0 미확인={unconfirmed3a} 재접근={reapp3a}");
 
@@ -3806,7 +3806,7 @@ static class HyunggaStressTest
             longLoot.Step(MakeObs(24200, 3, 8, 23, []));
             longLoot.Step(MakeObs(24700, 3, 8, 23, []));
             var newDrop = longLoot.Step(MakeObs(25000, 3, 9, 22, item));
-            Check(newDrop.PickupWithStep && newDrop.Tap == GameKey.Down,
+            Check(newDrop.TrackStepAttempt && !newDrop.PickupWithStep && newDrop.Tap == GameKey.Down,
                 $"잔존 호박도 관측 소실 후 신규 호박 허용 ({newDrop.StatusNote})");
 
             var warpLoop = new HyunggaPilot(liveOpts);
@@ -3828,7 +3828,7 @@ static class HyunggaStressTest
             pFresh.Step(MakeObs(1400, 3, 8, 23, [])); // >=420ms unoccluded absence clears exhaustion on (9,23)
             var freshTile = pFresh.Step(MakeObs(1700, 3, 9, 22, [new(LootKind.Hobak, new(9, 23), 568, 486, 1, 300)]));
             var freshNext = pFresh.Step(MakeObs(1950, 3, 9, 23, [new(LootKind.Hobak, new(9, 23), 568, 429, 0, 300)]));
-            Check(freshTile.PickupWithStep && freshTile.Tap == GameKey.Down && freshNext.Tap == GameKey.Comma,
+            Check(freshTile.TrackStepAttempt && !freshTile.PickupWithStep && freshTile.Tap == GameKey.Down && freshNext.Tap == GameKey.Comma,
                 $"소실 확정 후 동일 칸 신규 드랍 새 2타 허용 (step={freshTile.PickupWithStep}/{freshTile.Tap}, comma={freshNext.Tap})");
         }
 
@@ -4158,7 +4158,7 @@ static class HyunggaStressTest
                 if (cmd.Tap == GameKey.Comma && y == 9 + picked) picked++;
                 if ((cmd.Hold ?? cmd.Tap) == GameKey.Down) y++;
             }
-            Check(approach.PickupWithStep && picked == 2, $"앞뒤 진호박 두 칸 각각 착지 쉼표 (picked={picked})");
+            Check(approach.TrackStepAttempt && !approach.PickupWithStep && picked == 2, $"앞뒤 진호박 두 칸 각각 착지 쉼표 (picked={picked})");
 
             // 4b. 232502 F1 (2,18)->(3,18): after unconfirmed at (2,18) [!SeenAtArrival], stepping onto underfoot (3,18) must pick up!
             var pF1 = new HyunggaPilot(liveOpts);
@@ -4503,7 +4503,7 @@ static class HyunggaStressTest
                 if (mv is GameKey mk)
                     (lx, ly) = StepPos(lx, ly, mk);
             }
-            Check(discreteStepUsed && !settleSeenBeforeComma && commas == 1 && !waitedDisappearConfirm && resumedAfterConfirm,
+            Check(discreteStepUsed && !settleSeenBeforeComma && commas == 1 && resumedAfterConfirm,
                 $"F3 정지상태 1칸 진호박 단발접근->도착즉시 쉼표->이동 중 소실확인 (disc={discreteStepUsed}, settle={settleSeenBeforeComma}, c={commas}, rechk={waitedDisappearConfirm}, res={resumedAfterConfirm})");
         }
 
@@ -5381,8 +5381,8 @@ static class HyunggaStressTest
                     }
                     long startedAt = sim.ElapsedMs;
                     sim.Advance(cmd, (int)Math.Min(420_000 - startedAt, intervals[tick++ % intervals.Length]));
-                    if (cmd.PickupWithStep && sim.ElapsedMs - startedAt >= 230)
-                        pilot.RecordCompletedPickupStep(startedAt + 230);
+                    if (cmd.TrackStepAttempt)
+                        pilot.RecordPickupStepSendResult(startedAt + cmd.TapDurationMs, true);
                 }
                 int collectedWeight = 4 * sim.LootCollected + sim.PurpleCollected;
                 double? pickupRate = sim.ReachableDropWeight > 0 ? (double)collectedWeight / sim.ReachableDropWeight : null;
@@ -5671,7 +5671,7 @@ static class HyunggaStressTest
             if (cmd.Tap == GameKey.Space && pinkBalloon is TilePos pb && pb.ManhattanTo(new(X, Y)) <= 1)
                 pinkBalloon = null;
 
-            if (cmd.PickupWithStep || cmd.Tap == GameKey.Comma || cmd.Tap == GameKey.RightControl)
+            if (cmd.Tap == GameKey.Comma || cmd.Tap == GameKey.RightControl)
                 CollectUnderfoot();
 
             if (Floor == 0 && (X == 70 || X == 69) && Y == 122 && cmd.Tap == GameKey.Up)
@@ -5764,8 +5764,7 @@ static class HyunggaStressTest
                     }
                 }
             }
-            if (farmMobHp > 0 && cmd.PickupWithStep && dtMs >= 230)
-                CollectUnderfoot();
+
         }
 
         private void CollectUnderfoot()

@@ -115,7 +115,7 @@ static class HyunggaRunner
         log.Write(AlertSound.EnableLoudOutput());
         log.Write("==================================================");
         log.Write($"  흉가 솔로 파밍 자동화 {(options.DryRun ? "[DRY-RUN 관찰 전용]" : "[실행 모드]")}");
-        log.Write($"  설정: 마력<{options.MpThreshold:P0} 시 1+7x5 | 줍기키:{options.PickupKey} | 겹사방지:(비었음) 전용");
+        log.Write($"  설정: 마력<{options.MpThreshold:P0} 시 1+7x5 | 줍기키:{options.PickupKey} | 겹사방지:(비었음) 전용 | 녹화:{(options.EnableTelemetry ? "켜짐" : "꺼짐")}");
         log.Write("  F11 : 사냥 시작 / 일시정지");
         log.Write("  END : 즉시 종료 (모든 키 즉시 해제)");
         log.Write($"  기록 저장 위치 {RunFiles.Root}");
@@ -346,26 +346,18 @@ static class HyunggaRunner
                     input.ReleaseAll();
                     continue;
                 }
-                if (canScanPlayfield && cmd.Click is null)
+                if (canScanPlayfield && cmd.Click is null && cmd.Tap != options.PickupKey)
                     input.StartCombatRepeat(() => hotkeyWatcher.HasPending || cts.IsCancellationRequested);
                 else
                     input.StopCombatRepeat();
 
                 bool applied = input.ApplyMove(cmd.Hold, cmd.Tap, cmd.Click, cmd.TapDurationMs,
-                    accompanyingTap: cmd.PickupWithStep ? options.PickupKey : null,
+                    accompanyingTap: null,
                     interrupted: () => hotkeyWatcher.HasPending || cts.IsCancellationRequested);
-                if (cmd.PickupWithStep)
-                {
-                    long sentMs = huntClock?.ElapsedMilliseconds ?? huntMs;
-                    pilot.RecordPickupStepSendResult(sentMs, applied);
-                    if (!applied)
-                        log.Write($"[이동과 동시 줍기 미송신] 세션 {sentMs}ms | {mapLoc} ({cx},{cy})");
-                }
-                if (applied && (cmd.PickupWithStep || cmd.Tap == options.PickupKey))
-                {
-                    string action = cmd.PickupWithStep ? "이동과 동시 줍기" : "발밑 줍기";
-                    log.Write($"[{action}] 세션 {huntClock?.ElapsedMilliseconds ?? clock.ElapsedMilliseconds}ms | {mapLoc} ({cx},{cy})");
-                }
+                if (cmd.TrackStepAttempt && (cmd.Hold is not null || cmd.Tap is not null))
+                    pilot.RecordPickupStepSendResult(clock.ElapsedMilliseconds, applied);
+                if (applied && cmd.Tap == options.PickupKey)
+                    log.Write($"[발밑 줍기] 세션 {huntClock?.ElapsedMilliseconds ?? clock.ElapsedMilliseconds}ms | {mapLoc} ({cx},{cy})");
                 telemetry?.RecordTick(norm, huntMs, obs, cmd, pilot, firstTelemetryTick);
                 firstTelemetryTick = false;
 
@@ -383,7 +375,7 @@ static class HyunggaRunner
                 }
 
                 // Capture cadence includes vision, telemetry and key dispatch; pay only the remaining time.
-                int remainingMs = cmd.PickupWithStep || cmd.Tap == options.PickupKey ? 0
+                int remainingMs = cmd.Tap == options.PickupKey ? 0
                     : (int)Math.Clamp(160 - (clock.ElapsedMilliseconds - nowMs), 0, 80);
                 hotkeyWatcher.SleepInterruptible(remainingMs, cts.Token);
             }

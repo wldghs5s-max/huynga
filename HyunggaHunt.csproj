@@ -21,6 +21,9 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DefineConstants>$(DefineConstants);PORTABLE_SINGLE_FILE</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(TelemetryDefaultOn)' == 'true'">
+    <DefineConstants>$(DefineConstants);TELEMETRY_DEFAULT_ON</DefineConstants>
+  </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="OpenCvSharp5" Version="5.1.0.20261115" />
     <PackageReference Include="OpenCvSharp5.runtime.win" Version="5.1.0.20261115" />

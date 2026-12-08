@@ -6,7 +6,7 @@ static class FarmTravelAudit
 {
     public static int Run()
     {
-        int failures = CheckF9SouthDrop() + CheckSlideLandings() + CheckReappearingBurstDrop() + CheckSubPcStall(false) + CheckSubPcStall(true) + CheckDeadlock025031AndClosedLoopPickups() + CheckLootReviewRegressions() + CheckPostCapExceptionSnapshots();
+        int failures = CheckF9SouthDrop() + CheckSlideLandings() + CheckReappearingBurstDrop() + CheckSubPcStall(false) + CheckSubPcStall(true) + CheckDeadlock025031AndClosedLoopPickups() + CheckLandingSinglePickupRegressions() + CheckLootReviewRegressions() + CheckPostCapExceptionSnapshots();
         // 011239 at 1754418ms: first Left was sent, the second was suppressed
         // for a HUD sample. A missing sample cannot prove two failed steps.
         var retryPilot = NewPilot();
@@ -18,7 +18,7 @@ static class FarmTravelAudit
         var arrived = waiting with { CoordX = 12, ElapsedMs = 6090 };
         var pickup = retryPilot.Step(arrived);
         var later = retryPilot.Step(arrived with { ElapsedMs = 6450 });
-        bool retryOk = first.Tap == GameKey.Left && first.PickupWithStep && heldBack.Tap is null
+        bool retryOk = first.Tap == GameKey.Left && !first.PickupWithStep && heldBack.Tap is null
             && heldBack.Hold is null && second.Tap == GameKey.Left && !second.PickupWithStep
             && pickup.Tap == GameKey.Comma && later.Tap != GameKey.Comma;
         Console.WriteLine($"F9 011239 withheld retry: first={first.Tap} wait={heldBack.StatusNote} retry={second.Tap} pickup={pickup.Tap} pass={retryOk}");
@@ -43,6 +43,54 @@ static class FarmTravelAudit
         }
         Console.WriteLine($"F1 main-PC cliff: ticks={steps} blockedInputs={collisions} reached={cliffPos == new TilePos(12, 17)}");
         if (collisions > 0 || cliffPos != new TilePos(12, 17)) failures++;
+        // 2026-12-08 011329 1142210ms / 005912 2956062ms: a Windows logoff notice took focus, the inactive
+        // game dimmed its title to an unreadable gray and the hunt waited silently for 10 minutes.
+        var syncPilot = NewPilot();
+        syncPilot.Step(Observe(2, new(23, 22), 1000));
+        var dimTitle = Observe(2, new(23, 22), 1300) with { Location = new(MapKind.Unknown) };
+        var syncFirst = syncPilot.Step(dimTitle);
+        var syncBefore = syncPilot.Step(dimTitle with { ElapsedMs = 9200 });
+        var syncAlert = syncPilot.Step(dimTitle with { ElapsedMs = 9400 });
+        var glitchPilot = NewPilot();
+        glitchPilot.Step(Observe(2, new(23, 22), 1000));
+        var glitch1 = glitchPilot.Step(dimTitle with { ElapsedMs = 6000 });
+        glitchPilot.Step(Observe(2, new(23, 22), 6300));
+        var glitch2 = glitchPilot.Step(dimTitle with { ElapsedMs = 6600 });
+        var glitch3 = glitchPilot.Step(dimTitle with { ElapsedMs = 12000 });
+        bool syncOk = !syncFirst.PauseAndAlert && !syncBefore.PauseAndAlert && syncAlert.PauseAndAlert
+            && syncPilot.Phase == PilotPhase.Paused
+            && !glitch1.PauseAndAlert && !glitch2.PauseAndAlert && !glitch3.PauseAndAlert;
+        Console.WriteLine($"1208 unreadable title alert: first={syncFirst.StatusNote} before={syncBefore.PauseAndAlert} alert={syncAlert.AlertReason} glitchReset={!glitch3.PauseAndAlert} pass={syncOk}");
+        if (!syncOk) failures++;
+
+        // 2026-12-08 settle wait: a character pushed back to the source tile before the 600 ms comma
+        // sends no comma, so the edge-failure deferral and chase-effort limit must still end the re-approaches.
+        {
+            var bouncePilot = NewPilot();
+            TilePos from = new(8, 7), onto = new(8, 6);
+            var item = new DetectedLoot(LootKind.Hobak, onto, 514, 378, 1, 430);
+            int approaches = 0, commas = 0;
+            var trail = new List<string>();
+            long t = 1000;
+            for (int cycle = 0; cycle < 10; cycle++, t += 900)
+            {
+                var step = bouncePilot.Step(Observe(1, from, t) with { LootDrops = [item] });
+                trail.Add($"{t} {step.Hold}/{step.Tap}/{step.TrackStepAttempt} {step.StatusNote}");
+                if (step.Tap == GameKey.Comma) commas++;
+                if (!step.TrackStepAttempt) continue;
+                approaches++;
+                bouncePilot.RecordCompletedPickupStep(t + 230);
+                var land = bouncePilot.Step(Observe(1, onto, t + 360));
+                trail.Add($"{t + 360} {land.Hold}/{land.Tap} {land.StatusNote}");
+                if (land.Tap == GameKey.Comma) commas++;
+            }
+            bool released = trail[^1].Contains("순회");
+            bool bounceOk = approaches is >= 1 and <= 4 && commas == 0 && released;
+            Console.WriteLine($"1208 displaced before settle comma: approaches={approaches} commas={commas} released={released} pass={bounceOk}");
+            if (!bounceOk || Environment.GetEnvironmentVariable("HYUNGGA_AUDIT_VERBOSE") == "1")
+                Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail));
+            if (!bounceOk) failures++;
+        }
 
         foreach (int floor in new[] { 2, 6 })
         {
@@ -219,7 +267,7 @@ static class FarmTravelAudit
             var cmd = pilot.Step(Observe(9, new(7, y), now) with { LootDrops = loot });
             if (!loot.Any(d => d.Kind == LootKind.Jinhobak && d.Tile == target)
                 || (y < 17 && (cmd.Hold ?? cmd.Tap) != GameKey.Down)
-                || (y == 17 && (cmd.Tap != GameKey.Down || !cmd.PickupWithStep))
+                || (y == 17 && (cmd.Tap != GameKey.Down || cmd.PickupWithStep))
                 || (now == 2750 && cmd.Tap != GameKey.Comma)
                 || (now == 3100 && cmd.Tap == GameKey.Comma))
             {
@@ -240,13 +288,27 @@ static class FarmTravelAudit
         var drop = new DetectedLoot(LootKind.Hobak, target, 514, 378, 1, 430);
         var approach = pilot.Step(Observe(1, source, 1000) with { LootDrops = [drop] });
         pilot.RecordCompletedPickupStep(1230);
-        pilot.Step(Observe(1, target, 1360));
-        var firstSight = pilot.Step(Observe(1, source, 1650) with { LootDrops = [drop] });
-        var retry = pilot.Step(Observe(1, source, 1900) with { LootDrops = [drop] });
-        pilot.RecordCompletedPickupStep(2130);
-        pilot.Step(Observe(1, target, 2260));
-        var afterFailure = new[] { 2550, 2800, 3100, 5000 }.Select(ms =>
+        // 2026-12-08: the landing comma waits for the 600 ms settle point, so each landing holds one extra frame.
+        var hiddenLanding = pilot.Step(Observe(1, target, 1360));
+        var settledComma = pilot.Step(Observe(1, target, 1620));
+        var firstSight = pilot.Step(Observe(1, source, 1910) with { LootDrops = [drop] });
+        var retry = pilot.Step(Observe(1, source, 2160) with { LootDrops = [drop] });
+        pilot.RecordCompletedPickupStep(2390);
+        pilot.Step(Observe(1, target, 2520));
+        pilot.Step(Observe(1, target, 2780));
+        var afterFailure = new[] { 3070, 3320, 3620, 5520 }.Select(ms =>
             pilot.Step(Observe(1, source, ms) with { LootDrops = [drop] })).ToArray();
+        bool passed = hiddenLanding.Tap is null && hiddenLanding.Hold is null && settledComma.Tap == GameKey.Comma
+            && approach.TrackStepAttempt && !approach.PickupWithStep && !firstSight.PickupWithStep
+            && !retry.PickupWithStep && retry.Tap == GameKey.Up
+            && afterFailure.All(cmd => !cmd.PickupWithStep && cmd.Tap != GameKey.Comma);
+        Console.WriteLine($"F1 094613 remaining pumpkin: first={firstSight.PickupWithStep} retry={retry.PickupWithStep}/{retry.Tap} bounded={passed}");
+        if (!passed)
+            Console.WriteLine($"  approach={approach.Tap}/{approach.StatusNote} landing={hiddenLanding.Tap}/{hiddenLanding.StatusNote} "
+                + $"settled={settledComma.Tap}/{settledComma.StatusNote} "
+                + $"first={firstSight.Tap}/{firstSight.StatusNote} retry={retry.Hold}/{retry.Tap}/{retry.StatusNote} "
+                + $"after={string.Join(" | ", afterFailure.Select(c => $"{c.Hold}/{c.Tap}/{c.StatusNote}"))}");
+        int failures = passed ? 0 : 1;
         // Main PC 014022: both items were still detected on the first HUD-confirmed landing.
         foreach (var (from, to, kind) in new[] {
             (new TilePos(2, 11), new TilePos(2, 12), LootKind.Hobak),
@@ -254,19 +316,27 @@ static class FarmTravelAudit
         {
             var landingPilot = NewPilot();
             var item = drop with { Tile = to, Kind = kind };
-            if (!landingPilot.Step(Observe(1, from, 1000) with { LootDrops = [item] }).PickupWithStep)
-                return 1;
+            if (!landingPilot.Step(Observe(1, from, 1000) with { LootDrops = [item] }).TrackStepAttempt)
+            {
+                Console.WriteLine($"F1 014022 landing {to}: step not tracked pass=False");
+                failures++;
+                continue;
+            }
             landingPilot.RecordCompletedPickupStep(1230);
+            // 2026-12-08 sub-PC: a comma under 600 ms after the step key missed 12-16% of the time,
+            // so the HUD-confirmed landing at 369 ms waits in place and picks at the settle point.
             var landed = landingPilot.Step(Observe(1, to, 1369) with { LootDrops = [item] });
-            var next = landingPilot.Step(Observe(1, to, 1570) with { LootDrops = [item] });
-            if (landed.Tap != GameKey.Comma || landed.Hold != null || next.Tap == GameKey.Comma)
-                return 1;
+            var settled = landingPilot.Step(Observe(1, to, 1620) with { LootDrops = [item] });
+            var next = landingPilot.Step(Observe(1, to, 1780) with { LootDrops = [item] });
+            if (landed.Tap != null || landed.Hold != null || settled.Tap != GameKey.Comma || settled.Hold != null
+                || next.Tap == GameKey.Comma)
+            {
+                Console.WriteLine($"F1 014022 landing {to}: landed={landed.Hold}/{landed.Tap}/{landed.StatusNote} "
+                    + $"settled={settled.Tap} next={next.Tap}/{next.StatusNote} pass=False");
+                failures++;
+            }
         }
-        bool passed = approach.PickupWithStep && !firstSight.PickupWithStep
-            && retry.PickupWithStep && retry.Tap == GameKey.Up
-            && afterFailure.All(cmd => !cmd.PickupWithStep && cmd.Tap != GameKey.Comma);
-        Console.WriteLine($"F1 094613 remaining pumpkin: first={firstSight.PickupWithStep} retry={retry.PickupWithStep}/{retry.Tap} bounded={passed}");
-        return passed ? 0 : 1;
+        return failures;
     }
 
     private static int CheckSlideLandings()
@@ -289,7 +359,7 @@ static class FarmTravelAudit
             var landing = adjacent with { CoordX = 5, ElapsedMs = 1190722, HpRatio = hp };
             var landed = pilot.Step(landing);
             var after = pilot.Step(landing with { ElapsedMs = 1191000, LootDrops = [] });
-            if (!first.PickupWithStep || landed.Tap != expected || (hp >= .55 && after.Tap != GameKey.Digit7))
+            if (first.Tap != GameKey.Left || first.PickupWithStep || landed.Tap != expected || (hp >= .55 && after.Tap != GameKey.Digit7))
                 failures++;
         }
         using var fixture = typeof(FarmTravelAudit).Assembly.GetManifestResourceStream("fixtures/slide-landing.jsonl")
@@ -315,16 +385,15 @@ static class FarmTravelAudit
                     decisions.Add($"{r.Ms} {pos} {cmd.StatusNote} {cmd.Tap} paired={cmd.PickupWithStep}");
                 if (r.Ms >= approach && r.Ms <= oldComma)
                 {
-                    if (cmd.PickupWithStep && cmd.Tap == GameKey.Left && new TilePos(pos.X - 1, pos.Y) == target)
+                    if (!cmd.PickupWithStep && cmd.Tap == GameKey.Left && new TilePos(pos.X - 1, pos.Y) == target)
                     {
-                        taps++;
                         stepped |= r.Ms == approach;
                     }
                     if (cmd.Tap == GameKey.Comma && pos == target) { taps++; picked = r.Ms; }
                 }
                 if (r.Ms > arrival && (cmd.Hold ?? cmd.Tap) is not null) resumed = true;
             }
-            bool ok = stepped && picked == arrival && taps == 2 && resumed;
+            bool ok = stepped && picked == arrival && taps == 1 && resumed;
             Console.WriteLine($"sub-PC F{floor} slide old={oldComma}ms new={picked}ms paired={stepped} pickupInputs={taps} resumed={resumed} pass={ok}");
             if (!ok)
             {
@@ -603,7 +672,7 @@ static class FarmTravelAudit
                 bool occluded = tick > 0 && pos == new TilePos(26, 11);
                 var drops = (collected || occluded) ? Array.Empty<DetectedLoot>() : [drop with { DistanceTiles = pos.ManhattanTo(dropPos) }];
                 var cmd = p.Step(Observe(3, pos, t) with { LootDrops = drops });
-                if (cmd.PickupWithStep) p.RecordCompletedPickupStep(t + 230);
+                if (cmd.TrackStepAttempt) p.RecordCompletedPickupStep(t + 230);
                 var diag = p.LastLootDiagnostic;
                 if (diag is not null)
                 {
@@ -702,37 +771,47 @@ static class FarmTravelAudit
             var appA = pGone.Step(Observe(3, from, 1000) with { LootDrops = [item] });
             pGone.RecordCompletedPickupStep(1230);
             var waitA = pGone.Step(Observe(3, from, 1350)); // HUD delayed, drop occluded
-            var landA = pGone.Step(Observe(3, to, 1500));   // HUD catches up, drop gone
-            Verify(appA.PickupWithStep && waitA.Hold is null && waitA.Tap is null && !waitA.PickupWithStep
+            var settleA = pGone.Step(Observe(3, to, 1500)); // HUD catches up, drop gone; the step is 500 ms old
+            var landA = pGone.Step(Observe(3, to, 1620));
+            Verify(appA.Tap == GameKey.Up && !appA.PickupWithStep && waitA.Hold is null && waitA.Tap is null && !waitA.PickupWithStep
                 && pGone.LastLootDiagnostic is not { TargetDecision: "release_deferred" }
-                && landA.Tap != GameKey.Comma && pGone.Phase == PilotPhase.HuntFloor,
-                $"delayed HUD gone-on-landing (wait={waitA.StatusNote}, landPhase={pGone.Phase}, landTap={landA.Tap})");
+                && settleA.Tap is null && settleA.Hold is null
+                && landA.Tap == GameKey.Comma && pGone.Phase == PilotPhase.LootPickup,
+                $"delayed HUD gone-on-landing (wait={waitA.StatusNote}, settle={settleA.Tap}, landPhase={pGone.Phase}, landTap={landA.Tap})");
 
             var pRem = NewPilot();
             pRem.Step(Observe(3, new(24, 9), 700));
             var appB = pRem.Step(Observe(3, from, 1000) with { LootDrops = [item] });
             pRem.RecordCompletedPickupStep(1230);
             var waitB = pRem.Step(Observe(3, from, 1350));
-            var landB = pRem.Step(Observe(3, to, 1500) with { LootDrops = [item with { DistanceTiles = 0 }] });
-            var reviewB = pRem.Step(Observe(3, to, 1700) with { LootDrops = [item with { DistanceTiles = 0 }] });
-            var doneB = pRem.Step(Observe(3, to, 1780) with { LootDrops = [item with { DistanceTiles = 0 }] });
-            var sweepB = pRem.Step(Observe(3, to, 2000));
-            Verify(appB.PickupWithStep && waitB.Hold is null && waitB.Tap is null
+            var settleB = pRem.Step(Observe(3, to, 1500) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var landB = pRem.Step(Observe(3, to, 1620) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var reviewB = pRem.Step(Observe(3, to, 1820) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var doneB = pRem.Step(Observe(3, to, 1900) with { LootDrops = [item with { DistanceTiles = 0 }] });
+            var sweepB = pRem.Step(Observe(3, to, 2120));
+            Verify(appB.Tap == GameKey.Up && !appB.PickupWithStep && waitB.Hold is null && waitB.Tap is null
+                && settleB.Tap is null && settleB.Hold is null
                 && landB.Tap == GameKey.Comma && landB.Hold is null
                 && reviewB.Tap != GameKey.Comma && doneB.Tap != GameKey.Comma
                 && sweepB.Tap != GameKey.Comma && pRem.Phase == PilotPhase.HuntFloor,
                 $"delayed HUD still-underfoot (wait={waitB.Tap}, land={landB.Tap}, done={doneB.Tap}, sweep={sweepB.Hold}/{pRem.Phase})");
         }
 
-        // 5. Normal one-shot pickup: 0 extra waits, 0 extra comma, immediate sweep resumption
+        // 5. Normal one-shot pickup: one settle wait until the step is 600 ms old, then exactly one comma
+        //    (2026-12-08 sub-PC: commas 300-499 ms after the step were dropped 12-16% of the time).
         {
             var pNorm = NewPilot();
             pNorm.Step(Observe(3, new(24, 9), 700));
             var appN = pNorm.Step(Observe(3, new(26, 11), 1000) with { LootDrops = [new(LootKind.Hobak, new(26, 10), 756, 375, 1, 350)] });
             pNorm.RecordCompletedPickupStep(1230);
-            var landN = pNorm.Step(Observe(3, new(26, 10), 1360));
-            Verify(appN.PickupWithStep && landN.Tap != GameKey.Comma && pNorm.Phase == PilotPhase.HuntFloor && (landN.Hold ?? landN.Tap) is not null,
-                $"normal one-shot fast flow (tap={appN.Tap}/pws={appN.PickupWithStep}, landTap={landN.Tap}, phase={pNorm.Phase})");
+            var settleN = pNorm.Step(Observe(3, new(26, 10), 1360));
+            var early = pNorm.Step(Observe(3, new(26, 10), 1560));
+            var landN = pNorm.Step(Observe(3, new(26, 10), 1620));
+            var nextN = pNorm.Step(Observe(3, new(26, 10), 1750));
+            Verify(appN.Tap == GameKey.Up && !appN.PickupWithStep && settleN.Tap is null && settleN.Hold is null
+                && early.Tap is null && early.Hold is null
+                && landN.Tap == GameKey.Comma && landN.Hold is null && nextN.Tap != GameKey.Comma,
+                $"normal one-shot after 600 ms settle (tap={appN.Tap}/pws={appN.PickupWithStep}, settle={settleN.Tap}, early={early.Tap}, landTap={landN.Tap}, phase={pNorm.Phase})");
         }
 
         {
@@ -752,7 +831,7 @@ static class FarmTravelAudit
                 }
             }
             var nearby = pilot.Step(Observe(3, near, failedAt + 2000) with { LootDrops = [item] });
-            Verify(failedAt > 0 && nearby.PickupWithStep && nearby.Tap == GameKey.Up,
+            Verify(failedAt > 0 && !nearby.PickupWithStep && nearby.Tap == GameKey.Up,
                 $"distant chase deferred, one direct retry when patrol gets close (failedAt={failedAt}, action={nearby.StatusNote})");
         }
 
@@ -791,6 +870,152 @@ static class FarmTravelAudit
                 if (pickedOpen && pAdj.Phase == PilotPhase.HuntFloor) break;
             }
             Verify(pickedOpen, $"distinct adjacent drops + wall drop isolation (pickedOpen={pickedOpen}, endPos={pos})");
+        }
+
+        return failures;
+    }
+
+    private static int CheckLandingSinglePickupRegressions()
+    {
+        int failures = 0;
+        void Verify(bool cond, string msg)
+        {
+            Console.WriteLine($"  [landing-1shot] {msg} {(cond ? "PASS" : "FAIL")}");
+            if (!cond) failures++;
+        }
+
+        // 1. Exact-landing 1-shot pickup + foot-position wait (fixed Y axis at y=6 <= 7) + stacked different-kind reveal
+        {
+            var p = NewPilot();
+            p.Step(Observe(3, new(24, 9), 700));
+            Point center = HyunggaVision.ComputeExactPlayerFoot(3, 26, 6);
+            DetectedLoot jin = new(LootKind.Jinhobak, new(26, 6), center.X, center.Y, 1, 500);
+            DetectedLoot stackedHobak = new(LootKind.Hobak, new(26, 6), center.X, center.Y, 0, 380);
+
+            var stepCmd = p.Step(Observe(3, new(26, 7), 1000) with { LootDrops = [jin] });
+            p.RecordPickupStepSendResult(1080, true);
+            var waitFoot = p.Step(Observe(3, new(26, 6), 1240) with
+            {
+                ObservedFoot = new Point(center.X, center.Y + 40),
+                LootDrops = Array.Empty<DetectedLoot>()
+            });
+            var settle = p.Step(Observe(3, new(26, 6), 1380) with
+            {
+                ObservedFoot = center,
+                LootDrops = [jin with { DistanceTiles = 0 }]
+            });
+            var comma1 = p.Step(Observe(3, new(26, 6), 1620) with
+            {
+                ObservedFoot = center,
+                LootDrops = [jin with { DistanceTiles = 0 }]
+            });
+            var comma2 = p.Step(Observe(3, new(26, 6), 1780) with
+            {
+                ObservedFoot = center,
+                LootDrops = [stackedHobak]
+            });
+            var after2 = p.Step(Observe(3, new(26, 6), 1940) with
+            {
+                ObservedFoot = center,
+                LootDrops = Array.Empty<DetectedLoot>()
+            });
+
+            bool ok = stepCmd.Tap == GameKey.Up && !stepCmd.PickupWithStep && stepCmd.TrackStepAttempt
+                && waitFoot.Tap is null && waitFoot.StatusNote.Contains("발 위치 확인")
+                && settle.Tap is null && settle.StatusNote.Contains("발 위치 확인")
+                && comma1.Tap == GameKey.Comma && comma1.Hold is null
+                && comma2.Tap == GameKey.Comma && comma2.Hold is null
+                && after2.Tap != GameKey.Comma;
+            Verify(ok, $"exact-landing 1-shot + stacked drop (step={stepCmd.Tap}/pws={stepCmd.PickupWithStep}/track={stepCmd.TrackStepAttempt}, wait={waitFoot.Tap}/{waitFoot.StatusNote}, c1={comma1.Tap}, c2={comma2.Tap}, after={after2.Tap})");
+        }
+
+        // 2. Wall-ahead guard must never strip Tap while leaving TrackStepAttempt=true on 1-tile loot approach
+        {
+            var p = NewPilot();
+            p.Step(Observe(3, new(24, 16), 800));
+            var priorCmd = p.Step(Observe(3, new(24, 17), 1000)); // Sweep/steers Down toward (24,18) next to (24,19) wall
+            var dropAhead = new DetectedLoot(LootKind.Hobak, new(24, 18), 731, 483, 1, 360);
+            var lootCmd = p.Step(Observe(3, new(24, 17), 1250) with { LootDrops = [dropAhead] });
+            var followCmd = p.Step(Observe(3, new(24, 17), 1450) with { LootDrops = [dropAhead] });
+
+            bool noOrphanTrack = (!lootCmd.TrackStepAttempt || (lootCmd.Hold ?? lootCmd.Tap) is not null)
+                && (!followCmd.TrackStepAttempt || (followCmd.Hold ?? followCmd.Tap) is not null);
+            bool validStepOrWait = lootCmd.Tap is null ? !lootCmd.TrackStepAttempt && lootCmd.StatusNote.Contains("좌표 확인")
+                : lootCmd.Tap == GameKey.Down && !lootCmd.PickupWithStep && lootCmd.TrackStepAttempt;
+            Verify((priorCmd.Hold ?? priorCmd.Tap) is not null && noOrphanTrack && validStepOrWait,
+                $"wall-ahead guard preserves TrackStepAttempt invariant (prior={priorCmd.Hold ?? priorCmd.Tap}, loot={lootCmd.Tap}/track={lootCmd.TrackStepAttempt}, follow={followCmd.Tap}/track={followCmd.TrackStepAttempt})");
+        }
+
+        // 3. Non-fixed-axis settle wait (F8 (3,16)->(3,15)), fixed-axis 19px remaining wait (F8 (3,15)->(4,15)),
+        //    and large process-clock offset origin_wait (2026-12-07 211828 regressions)
+        {
+            var p = NewPilot();
+            p.Step(Observe(8, new(3, 17), 1_499_700));
+            Point footCenter = HyunggaVision.ComputeExactPlayerFoot(8, 4, 15);
+            DetectedLoot drop315 = new(LootKind.Hobak, new(3, 15), 240, 319, 1, 350);
+            DetectedLoot drop415 = new(LootKind.Hobak, new(4, 15), footCenter.X, footCenter.Y, 1, 350);
+
+            var step315 = p.Step(Observe(8, new(3, 16), 1_500_000) with { LootDrops = [drop315] });
+            p.RecordPickupStepSendResult(1_500_095, true);
+            var originWait = p.Step(Observe(8, new(3, 16), 1_500_200)); // still on source tile within 280ms
+            bool originWaitOk = p.LastLootDiagnostic?.LandingObservation == "origin_wait"
+                && p.LastLootDiagnostic.EdgeFailures == 0
+                && originWait.Hold is null && originWait.Tap is null;
+            var earlyNonFixed = p.Step(Observe(8, new(3, 15), 1_500_250)); // landed on HUD, <600ms since step cmd
+            var late380 = p.Step(Observe(8, new(3, 15), 1_500_380)); // 2026-12-08: commas at 300-499 ms were dropped
+            var settled315 = p.Step(Observe(8, new(3, 15), 1_500_620));
+
+            // Fixed-axis (4,15) with remaining=19px (<27px old cutoff, >=14px new cutoff)
+            var step415 = p.Step(Observe(8, new(3, 15), 1_500_800) with { LootDrops = [drop415] });
+            p.RecordPickupStepSendResult(1_500_895, true);
+            var wait19px = p.Step(Observe(8, new(4, 15), 1_501_150) with
+            {
+                ObservedFoot = new Point(footCenter.X - 19, footCenter.Y)
+            });
+            var settled415 = p.Step(Observe(8, new(4, 15), 1_501_420) with
+            {
+                ObservedFoot = footCenter
+            });
+
+            bool ok = step315.Tap == GameKey.Up && step315.TapDurationMs == 85
+                && originWaitOk
+                && earlyNonFixed.Tap is null && earlyNonFixed.StatusNote.Contains("발 위치 확인")
+                && late380.Tap is null && late380.StatusNote.Contains("발 위치 확인")
+                && settled315.Tap == GameKey.Comma && settled315.TapDurationMs == 45
+                && step415.Tap == GameKey.Right && step415.TapDurationMs == 85
+                && wait19px.Tap is null && wait19px.StatusNote.Contains("발 위치 확인")
+                && settled415.Tap == GameKey.Comma && settled415.TapDurationMs == 45;
+            Verify(ok, $"settle-600ms + 19px-foot + origin-wait (originWait={originWaitOk}, early={earlyNonFixed.Tap}, at380={late380.Tap}, s315={settled315.Tap}/{settled315.TapDurationMs}, w19={wait19px.Tap}, s415={settled415.Tap})");
+        }
+
+        // 4. Hold-brake before Comma when arriving after consecutive continuous Hold ticks (2026-12-07 200900 F8 (24,11))
+        {
+            var p = NewPilot();
+            p.Step(Observe(8, new(24, 7), 1000));
+            DetectedLoot drop2411 = new(LootKind.Jinhobak, new(24, 11), 731, 429, 3, 500);
+            var hold1 = p.Step(Observe(8, new(24, 8), 1180) with { LootDrops = [drop2411] });
+            var hold2 = p.Step(Observe(8, new(24, 9), 1360) with { LootDrops = [drop2411 with { DistanceTiles = 2 }] });
+            var brakeCmd = p.Step(Observe(8, new(24, 11), 1540) with { LootDrops = [drop2411 with { DistanceTiles = 0 }] });
+            var commaCmd = p.Step(Observe(8, new(24, 11), 1700) with { LootDrops = [drop2411 with { DistanceTiles = 0 }] });
+            bool ok = hold1.Hold == GameKey.Down && hold2.Hold == GameKey.Down
+                && brakeCmd.Hold is null && brakeCmd.Tap is null && brakeCmd.StatusNote.Contains("정지 확인")
+                && commaCmd.Tap == GameKey.Comma && commaCmd.Hold is null;
+            Verify(ok, $"hold-brake before comma (hold1={hold1.Hold}, hold2={hold2.Hold}, brake={brakeCmd.Hold}/{brakeCmd.Tap}/{brakeCmd.StatusNote}, comma={commaCmd.Tap})");
+        }
+
+        // 5. Active-approach occlusion grace (2026-12-07 200900 F7 (25,6))
+        {
+            var pF7 = NewPilot();
+            pF7.Step(Observe(7, new(18, 4), 1000));
+            DetectedLoot jinF7 = new(LootKind.Jinhobak, new(25, 6), 950, 480, 8, 450);
+            var f7Start = pF7.Step(Observe(7, new(19, 4), 1200) with { LootDrops = [jinF7] });
+            pF7.Step(Observe(7, new(21, 4), 1450)); // dist 8 -> 6
+            pF7.Step(Observe(7, new(22, 4), 1850)); // dist 6 -> 5
+            pF7.Step(Observe(7, new(22, 5), 2250)); // dist 5 -> 4, refreshes lootChaseWallStartMs
+            var f7Keep = pF7.Step(Observe(7, new(22, 6), 2700)); // 1500ms occluded while actively closing (<2400ms)
+            bool f7Held = f7Start.StatusNote.Contains("25, Y = 6") && pF7.Phase == PilotPhase.LootPickup && f7Keep.StatusNote.Contains("25, Y = 6");
+
+            Verify(f7Held, $"F7 active-approach occlusion grace (f7Held={f7Held}/{f7Keep.StatusNote})");
         }
 
         return failures;
@@ -880,9 +1105,9 @@ static class FarmTravelAudit
                         GameKey.Left => new(simPos.X - 1, simPos.Y),
                         _ => new(simPos.X + 1, simPos.Y)
                     };
-                    if (simPos == new TilePos(7, 2) && cmd.PickupWithStep)
-                        steppedOnTile = true;
+
                 }
+                if (simPos == new TilePos(7, 2) && cmd.Tap == GameKey.Comma) steppedOnTile = true;
                 if (steppedOnTile && pF3.Phase == PilotPhase.HuntFloor)
                 {
                     resumed = true;
@@ -922,7 +1147,7 @@ static class FarmTravelAudit
             var pF9Clear = NewPilot();
             pF9Clear.Step(Observe(9, new(13, 9), 512600));
             HyunggaCommand pickup9 = pF9Clear.Step(Observe(9, new(13, 10), 512959) with { LootDrops = drops87 });
-            Verify(combatPreserved && pF9Clear.Phase == PilotPhase.LootPickup && pickup9.Tap == GameKey.Down && pickup9.PickupWithStep,
+            Verify(combatPreserved && pF9Clear.Phase == PilotPhase.LootPickup && pickup9.Tap == GameKey.Down && !pickup9.PickupWithStep,
                 $"F9 combat preserved + clear-field 1-tile pickup@(13,11) (combatOk={combatPreserved}, tap={pickup9.Tap}, pws={pickup9.PickupWithStep})");
         }
 
@@ -942,7 +1167,7 @@ static class FarmTravelAudit
             }
             bool f2Ok = at710862?.Tap == GameKey.Comma
                 && at711761?.StatusNote.Contains("X = 18, Y = 3") == true
-                && at712459 is { Tap: GameKey.Up, PickupWithStep: true }
+                && at712459 is { Tap: GameKey.Up, PickupWithStep: false }
                 && at713580?.Tap == GameKey.Comma;
             Verify(f2Ok,
                 $"F2 105644 adjacent drops separate (710862={at710862?.Tap}, 711761={at711761?.StatusNote}, 712459={at712459?.Tap}/pws={at712459?.PickupWithStep}, 713580={at713580?.Tap})");
