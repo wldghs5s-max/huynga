@@ -40,7 +40,8 @@ readonly record struct HyunggaObservation(
     IReadOnlyList<TilePos>? DeathSkulls = null,
     IReadOnlyCollection<TilePos>? IgnoredMonsterTiles = null,
     bool DungeonTilesLoading = false,
-    OverlayAlertKind OverlayKind = OverlayAlertKind.None)
+    OverlayAlertKind OverlayKind = OverlayAlertKind.None,
+    bool ChatInputOpen = false)
 {
     public OpenCvSharp.Point? ObservedFoot { get; init; }
     public IReadOnlyCollection<TilePos>? PreviousSpeakerTiles { get; init; }
@@ -77,6 +78,13 @@ sealed class HyunggaPilot
 
     private long? coordLostSinceMs;
     private long? mapSyncLostSinceMs;
+    // Chat input box: Esc cancels typing without sending (Enter would send the line).
+    private const long ChatEscapeIntervalMs = 500;
+    private const int ChatEscapeAttemptsBeforeAlert = 4;
+    private const long ChatOpenAlertMs = 5000;
+    private long? chatOpenSinceMs;
+    private long? chatLastEscapeMs;
+    private int chatEscapes;
     private int currentFloor;
     private int waypointIndex;
     private TilePos? prevCoord;
@@ -164,6 +172,9 @@ sealed class HyunggaPilot
         // straight-line distance while the walk still gets shorter.
         public int BestPathDist { get; set; } = int.MaxValue;
         public bool AdjacentRetryUsed { get; set; }
+        // Player tiles from which the drop was seen on AnchorTile. Seen from two or more places, it is a real
+        // drop there, not a one-frame projection slip.
+        public HashSet<TilePos> SeenFrom { get; } = [];
     }
 
     private const long RepeatedUnreachableDeferralMs = 180_000;
@@ -616,6 +627,7 @@ sealed class HyunggaPilot
     private HyunggaCommand CheckStationaryProgress(in HyunggaObservation obs, HyunggaCommand command)
     {
         if (!options.UseRecordedSweep || command.PauseAndAlert || obs.DungeonTilesLoading || obs.ParchmentModalOpen
+            || obs.ChatInputOpen
             || obs.Location.Kind != MapKind.DungeonFloor || obs.Location.Floor != currentFloor)
         {
             stationaryRecovery = null;
@@ -673,6 +685,29 @@ sealed class HyunggaPilot
                 : "알 수 없는 팝업/오버레이 감지";
             return new HyunggaCommand(null, null, null, true, reason, $"긴급정지: {reason}");
         }
+
+        // 1b. Chat input box open: arrow keys type into it instead of moving (hunt_20261209_004834).
+        // Esc cancels the line without sending it. Send nothing else until the box is closed.
+        if (obs.ChatInputOpen)
+        {
+            chatOpenSinceMs ??= obs.ElapsedMs;
+            if (chatEscapes >= ChatEscapeAttemptsBeforeAlert && obs.ElapsedMs - chatOpenSinceMs.Value >= ChatOpenAlertMs)
+            {
+                Phase = PilotPhase.Paused;
+                return new HyunggaCommand(null, null, null, true,
+                    $"채팅 입력창이 Esc {chatEscapes}회 후에도 닫히지 않음", "긴급정지: 채팅 입력창 열림");
+            }
+            if (chatLastEscapeMs is not long lastEscape || obs.ElapsedMs - lastEscape >= ChatEscapeIntervalMs)
+            {
+                chatLastEscapeMs = obs.ElapsedMs;
+                chatEscapes++;
+                return new HyunggaCommand(null, GameKey.Escape, null, false, null, $"채팅 입력창 닫기(Esc {chatEscapes}회)");
+            }
+            return new HyunggaCommand(null, null, null, false, null, "채팅 입력창 닫힘 확인 대기");
+        }
+        chatOpenSinceMs = null;
+        chatLastEscapeMs = null;
+        chatEscapes = 0;
 
         if (obs.DungeonTilesLoading)
             return new(null, null, null, false, null, $"{obs.Location.Floor}굴 지형 로딩 대기");
@@ -3188,8 +3223,15 @@ sealed class HyunggaPilot
                 && obs.LootDrops.Any(d => d.Kind == activeLootKind && d.Tile.ManhattanTo(tracked) == 1
                     && !spec.IsStaticBlocked(d.Tile) && d.Tile != spec.AvoidPortal && d.Tile != spec.ExitPortal
                     && !IsBlacklisted(currentFloor, d.Tile, nowMs));
-            if (obs.LootDrops.Any(d => IsExcludedNeighbor(d.Kind, d.Tile))
-                || prevFrameIgnoredLoot.Any(d => IsExcludedNeighbor(d.Kind, d.Tile)) || staleArrival)
+            // Standing on the drop can project it one tile further onto a wall (hunt_20261209_010245 F8:
+            // J(19,19) seen from (19,18) and (22,14) read as J(19,20) from (19,19), so no comma was sent
+            // in 8 tries). A drop already seen on this tile from two other tiles is real; pick it up.
+            bool confirmedUnderFoot = tracked == here
+                && FindLootProgress(currentFloor, tracked, activeLootKind, allowAdjacentShift: false) is { } trackedProgress
+                && trackedProgress.SeenFrom.Count(t => t != tracked) >= 2;
+            if ((!confirmedUnderFoot && (obs.LootDrops.Any(d => IsExcludedNeighbor(d.Kind, d.Tile))
+                    || prevFrameIgnoredLoot.Any(d => IsExcludedNeighbor(d.Kind, d.Tile))))
+                || staleArrival)
             {
                 activeLootTarget = null;
                 lootArrivedTile = null;
@@ -3652,6 +3694,7 @@ sealed class HyunggaPilot
             {
                 entry.LastSeenMs = nowMs;
                 entry.UnoccludedAbsentSinceMs = null;
+                entry.SeenFrom.Add(here);
                 continue;
             }
             if (activeLootTarget == entry.AnchorTile || pendingPickupStep?.TargetTile == entry.AnchorTile)

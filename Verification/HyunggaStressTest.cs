@@ -3913,6 +3913,7 @@ static class HyunggaStressTest
                 ("hunt_20261203_153803/alert_20261203_153803_803.png", OverlayAlertKind.BottomTextAntiMacro, false),
                 ("hunt_20261203_152535/alert_20261203_162947_794.png", OverlayAlertKind.SelectServerMenu, true),
                 ("hunt_20261203_005100/0002_4066ms_alert.png", OverlayAlertKind.ShortcutsMenu, true),
+                ("hunt_20261209_191814/alert_20261209_193442_030.png", OverlayAlertKind.BottomTextAntiMacro, false),
             };
             using var hud = new HudCore();
             using var hh = new HyunggaHud();
@@ -3927,6 +3928,89 @@ static class HyunggaStressTest
                 OverlayAlertKind kind = vision.ClassifyLargeOverlay(im, loc.Kind, modal);
                 Check(kind == expected && HyunggaVision.IsMenuBlockOnly(kind) == menuOnly,
                     $"경보 분류 {rel}: expected={expected}, got={kind}");
+            }
+
+            // 12-09 sub-PC false alarms: both stopped on the first frame because the parchment check
+            // added up scattered dark pieces into a "title band". Neither frame shows a dialog.
+            var falseAlarms = new (string Rel, int PreviousFloor)[]
+            {
+                // F10 (21,20): monster speech bubble + HP bars + black pit on one row.
+                ("hunt_20261209_190431/alert_20261209_191801_570.png", 10),
+                // F7 -> F8 first frame: floor still half drawn (35% black).
+                ("hunt_20261209_193455/alert_20261209_194414_064.png", 7),
+            };
+            int falseAlarmFrames = 0;
+            foreach (var (rel, previousFloor) in falseAlarms)
+            {
+                string full = Path.Combine(casesRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(full)) continue;
+                falseAlarmFrames++;
+                using var im = Cv2.ImDecode(File.ReadAllBytes(full), ImreadModes.Color);
+                var loc = hh.ReadMapLocation(im);
+                bool modal = hud.HasCenterParchmentDialog(im);
+                bool loading = loc.Kind == MapKind.DungeonFloor
+                    && HyunggaVision.HasUnrenderedDungeonTiles(im, changingDungeonFloor: loc.Floor != previousFloor);
+                vision.ResetOverlayStreak();
+                OverlayAlertKind first = vision.ClassifyLargeOverlay(im, loc.Kind, modal, loading);
+                OverlayAlertKind second = vision.ClassifyLargeOverlay(im, loc.Kind, modal, loading);
+                Check(loc.Kind == MapKind.DungeonFloor && !modal && first == OverlayAlertKind.None && second == OverlayAlertKind.None,
+                    $"1209 오탐 {rel}: modal={modal}, loading={loading}, first={first}, second={second}");
+
+                // A real panel over the same frame must still stop the hunt.
+                using var covered = im.Clone();
+                Cv2.Rectangle(covered, new Rect(445, 247, 535, 340), new Scalar(85, 75, 65), -1);
+                Cv2.PutText(covered, "NOTICE", new Point(600, 355), HersheyFonts.HersheySimplex, 1, Scalar.White, 2);
+                bool coveredLoading = HyunggaVision.HasUnrenderedDungeonTiles(covered, changingDungeonFloor: loc.Floor != previousFloor);
+                vision.ResetOverlayStreak();
+                vision.ClassifyLargeOverlay(covered, loc.Kind, hud.HasCenterParchmentDialog(covered), coveredLoading);
+                OverlayAlertKind coveredKind = vision.ClassifyLargeOverlay(covered, loc.Kind, hud.HasCenterParchmentDialog(covered), coveredLoading);
+                Check(coveredKind == OverlayAlertKind.UnknownOverlay, $"1209 패널 덮은 {rel}: got={coveredKind}");
+            }
+            Console.WriteLine($"  [1209 팝업 오탐] 검사 장면={falseAlarmFrames}/{falseAlarms.Length}");
+            vision.ResetOverlayStreak();
+
+            // 12-09 004834: the chat input line opened at F9 (18,17); arrow keys went into it and the hunt
+            // stopped after 20 s. Esc cancels the line without sending it.
+            string chatOpen = Path.Combine(casesRoot, "hunt_20261209_004834", "0161_837817ms_alert.png");
+            string chatClosed = Path.Combine(casesRoot, "hunt_20261209_004834", "0160_795369ms_loot_try.png");
+            if (File.Exists(chatOpen) && File.Exists(chatClosed))
+            {
+                using var openIm = Cv2.ImDecode(File.ReadAllBytes(chatOpen), ImreadModes.Color);
+                using var closedIm = Cv2.ImDecode(File.ReadAllBytes(chatClosed), ImreadModes.Color);
+                Check(HyunggaVision.HasOpenChatInput(openIm) && !HyunggaVision.HasOpenChatInput(closedIm),
+                    "1209 채팅 입력창 감지 (열림 0161 / 닫힘 0160)");
+                // Typed text darkens part of the line; it is still an open box.
+                using var typed = openIm.Clone();
+                Cv2.PutText(typed, "3333333333 / 3333333333", new Point(70, 1048), HersheyFonts.HersheySimplex, 0.8, Scalar.Black, 2);
+                Check(HyunggaVision.HasOpenChatInput(typed), "1209 글자가 입력된 채팅 입력창 감지");
+            }
+            {
+                HyunggaObservation ChatObs(long ms, bool open) =>
+                    new(ms, true, 18, 17, 1.0, 0.39, new(MapKind.DungeonFloor, 9, 0.87), false, null, "", [], 0, false, -1,
+                        ChatInputOpen: open);
+                var chatPilot = new HyunggaPilot(liveOpts);
+                var c1 = chatPilot.Step(ChatObs(817797, true));
+                var c2 = chatPilot.Step(ChatObs(818050, true));
+                var c3 = chatPilot.Step(ChatObs(818310, true));
+                var c4 = chatPilot.Step(ChatObs(818560, false));
+                Check(c1.Tap == GameKey.Escape && c1.Hold is null && c1.Click is null && !c1.PauseAndAlert
+                    && c2.Tap is null && c2.Hold is null && !c2.PauseAndAlert
+                    && c3.Tap == GameKey.Escape && c3.Hold is null
+                    && !c4.PauseAndAlert && c4.Tap != GameKey.Escape && chatPilot.Phase != PilotPhase.Paused,
+                    $"1209 채팅 입력창 Esc 닫기 (c1={c1.Tap}/{c1.StatusNote}, c2={c2.Tap}, c3={c3.Tap}, c4={c4.StatusNote})");
+
+                var stuckPilot = new HyunggaPilot(liveOpts);
+                HyunggaCommand last = default;
+                int escapes = 0;
+                for (long t = 0; t <= 6000 && !last.PauseAndAlert; t += 250)
+                {
+                    last = stuckPilot.Step(ChatObs(820000 + t, true));
+                    if (last.Tap == GameKey.Escape) escapes++;
+                    Check(last.Hold is null && last.Tap is null or GameKey.Escape, $"1209 채팅 입력창 열린 동안 다른 키 전송 ({last.Hold}/{last.Tap})");
+                }
+                Check(last.PauseAndAlert && escapes >= 4 && last.AlertReason?.Contains("채팅") == true,
+                    $"1209 닫히지 않는 채팅 입력창 경보 (escapes={escapes}, reason={last.AlertReason})");
+                Console.WriteLine($"  [1209 채팅 입력창] Esc 닫기 확인, 안 닫힘 경보 Esc {escapes}회");
             }
 
             // Simulate 153803 F11 Reset() while bottom text prompt remains -> frame 1 immediately re-stops without sending keys

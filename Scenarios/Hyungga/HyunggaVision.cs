@@ -831,7 +831,8 @@ sealed class HyunggaVision : IDisposable
 
         // A floor transition can render just one side of the screen. Require several
         // runs of black gaps interleaved with terrain before suppressing generic overlays.
-        if (changingDungeonFloor && solidBlack >= solidSamples * 0.45 && mixedRows >= 5)
+        // The 7->8 frame of hunt_20261209_193455 (558365ms) was 35% black with 8 mixed rows.
+        if (changingDungeonFloor && solidBlack >= solidSamples * 0.30 && mixedRows >= 5)
             return true;
 
         // Check the center too so a solid dialog over a partially loaded map still alerts.
@@ -978,6 +979,29 @@ sealed class HyunggaVision : IDisposable
         OverlayAlertKind.UnknownOverlay => "알 수 없는 팝업/오버레이 감지",
         _ => "알 수 없는 팝업/오버레이 감지"
     };
+
+    /// <summary>
+    /// The chat input line (y 1027..1052, x 56..1404) is black while closed and white while typing.
+    /// When it is open, arrow keys go into the chat box instead of moving the character
+    /// (hunt_20261209_004834: F9 (18,17) 20 s stall).
+    /// </summary>
+    public static bool HasOpenChatInput(Mat frame1080p)
+    {
+        if (frame1080p.Width != 1920 || frame1080p.Height != 1080 || frame1080p.Type() != MatType.CV_8UC3)
+            return false;
+
+        int white = 0, samples = 0;
+        for (int y = 1030; y <= 1050; y += 4)
+        for (int x = 60; x <= 1400; x += 8)
+        {
+            Vec3b p = frame1080p.At<Vec3b>(y, x);
+            if (Math.Min(p.Item0, Math.Min(p.Item1, p.Item2)) >= 220)
+                white++;
+            samples++;
+        }
+        // Typed text darkens part of the line; the closed line has no white at all.
+        return white >= samples * 0.6;
+    }
 
     public static bool IsMenuBlockOnly(OverlayAlertKind kind) =>
         kind is OverlayAlertKind.ShortcutsMenu or OverlayAlertKind.SelectServerMenu;

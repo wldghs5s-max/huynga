@@ -326,6 +326,46 @@ static class FarmTravelAudit
                 Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail));
             if (!ok) failures++;
         }
+
+        // 2026-12-09 010245 1706886..1710380ms F8: J(19,19) was seen there from (19,18) and from the corridor,
+        // but standing on (19,19) the detector put it one tile down on the wall (19,20). The pilot took that
+        // for a wall drop, let go of the target, never sent a comma, and gave up after 8 approaches.
+        {
+            var pilot = NewPilot();
+            var spec = HyunggaMaps.GetFloor(8);
+            TilePos dropTile = new(19, 19), wallSide = new(19, 20);
+            var pos = new TilePos(19, 16);
+            var trail = new List<string>();
+            int commasOnDrop = 0;
+            long t = 8_000;
+            for (int i = 0; i < 40 && commasOnDrop == 0; i++, t += 350)
+            {
+                DetectedLoot[] seen = pos == dropTile
+                    ? [new DetectedLoot(LootKind.Jinhobak, wallSide, 715, 470, 1, 1100)]
+                    : [new DetectedLoot(LootKind.Jinhobak, dropTile, 715, 400, pos.ManhattanTo(dropTile), 1100)];
+                var cmd = pilot.Step(Observe(8, pos, t) with { LootDrops = seen });
+                trail.Add($"{t} ({pos.X},{pos.Y}) {cmd.Hold}/{cmd.Tap} {cmd.StatusNote}");
+                if (cmd.TrackStepAttempt)
+                    pilot.RecordCompletedPickupStep(t + 230);
+                if (cmd.Tap == GameKey.Comma && pos == dropTile)
+                    commasOnDrop++;
+                GameKey? dir = cmd.Hold ?? cmd.Tap;
+                if (dir is not (GameKey.Up or GameKey.Down or GameKey.Left or GameKey.Right))
+                    continue;
+                TilePos next = dir switch
+                {
+                    GameKey.Up => new(pos.X, pos.Y - 1), GameKey.Down => new(pos.X, pos.Y + 1),
+                    GameKey.Left => new(pos.X - 1, pos.Y), _ => new(pos.X + 1, pos.Y)
+                };
+                if (spec.CanStep(pos, dir.Value, allowExitPortal: true))
+                    pos = next;
+            }
+            bool ok = commasOnDrop > 0;
+            Console.WriteLine($"1209 F8 drop read onto wall from its own tile: commasOnDrop={commasOnDrop} ticks={trail.Count} pass={ok}");
+            if (!ok || verbose)
+                Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail));
+            if (!ok) failures++;
+        }
         return failures;
     }
 

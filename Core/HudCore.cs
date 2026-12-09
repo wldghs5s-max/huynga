@@ -114,21 +114,25 @@ sealed class HudCore : IDisposable
         int titleWidth = 440;
         byte[] titleBuffer = new byte[titleWidth * 3];
         // The fixed play-time banner ends above the centered dialog title area.
+        // A dialog title band is one unbroken dark run. Scattered dark pieces that only add up
+        // (a pit, HP bars and a speech bubble, or black gaps of a half-drawn floor) are not a dialog
+        // (hunt_20261209_190431 810536ms, hunt_20261209_193455 558365ms).
         for (int y = 174; y <= 360; y += 2)
         {
             nint rowPtr = frame1080p.Data + (y * stride) + (titleXStart * 3);
             System.Runtime.InteropServices.Marshal.Copy(rowPtr, titleBuffer, 0, titleBuffer.Length);
-            int dark = 0;
+            int run = 0;
+            int longestRun = 0;
             int samples = 0;
             for (int dx = 0; dx < titleWidth; dx += 2)
             {
                 int off = dx * 3;
                 int sum = titleBuffer[off] + titleBuffer[off + 1] + titleBuffer[off + 2];
-                if (sum < 165)
-                    dark++;
+                run = sum < 165 ? run + 1 : 0;
+                longestRun = Math.Max(longestRun, run);
                 samples++;
             }
-            if (samples > 0 && (double)dark / samples >= 0.80)
+            if (samples > 0 && (double)longestRun / samples >= 0.80)
                 return true;
         }
 

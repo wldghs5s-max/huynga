@@ -255,6 +255,7 @@ static class HyunggaRunner
                 OverlayAlertKind overlayKind = vision.ClassifyLargeOverlay(norm, mapLoc.Kind, parchmentModal, dungeonTilesLoading,
                     hasCoord && pilot.WaitingForTownRender(nowMs, cx, cy));
                 bool unknownOverlay = overlayKind != OverlayAlertKind.None;
+                bool chatInputOpen = HyunggaVision.HasOpenChatInput(norm);
 
                 ClickTarget? emptyClick = null;
                 string modalSummary = "";
@@ -303,7 +304,8 @@ static class HyunggaRunner
                     deathSkulls,
                     canScanPlayfield ? monsters.SpeakingGhostTiles : null,
                     dungeonTilesLoading,
-                    overlayKind)
+                    overlayKind,
+                    chatInputOpen)
                 {
                     PreviousSpeakerTiles = canScanPlayfield ? monsters.PreviousSpeakerTiles : null,
                     ObservedFoot = observedFoot
@@ -346,7 +348,8 @@ static class HyunggaRunner
                     input.ReleaseAll();
                     continue;
                 }
-                if (canScanPlayfield && cmd.Click is null && cmd.Tap != options.PickupKey)
+                // While the chat box is open the combat keys would be typed into it.
+                if (canScanPlayfield && !chatInputOpen && cmd.Click is null && cmd.Tap != options.PickupKey)
                     input.StartCombatRepeat(() => hotkeyWatcher.HasPending || cts.IsCancellationRequested);
                 else
                     input.StopCombatRepeat();
