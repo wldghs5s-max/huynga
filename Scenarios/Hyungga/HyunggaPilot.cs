@@ -293,6 +293,12 @@ sealed class HyunggaPilot
     private readonly HashSet<TilePos> prePickupDistinctAdjacentDrops = [];
     private readonly List<(LootKind Kind, TilePos Tile)> prevFrameIgnoredLoot = [];
     private (int Floor, TilePos Here, long Ms, IReadOnlyList<DetectedLoot> Drops)? priorDropFrame;
+    // HUD tile of the previous dungeon frame, and where each drop was seen while the HUD tile stood still.
+    // On the frame the HUD tile changes, the camera may not have scrolled yet and a drop reads one tile ahead
+    // in the step direction (12-09 logs: 35% of moving-frame readings).
+    private const long SettledDropMemoryMs = 3000;
+    private (int Floor, TilePos Here, long Ms)? lastDropHud;
+    private readonly Dictionary<(int Floor, LootKind Kind, TilePos Tile), long> settledDropSightings = new();
     private (DetectedLoot Drop, long SeenMs)? trackedLootSight;
     private long waypointPauseBudgetMs;
     private long lastFloorStepMs = -1;
@@ -335,6 +341,8 @@ sealed class HyunggaPilot
     public void Reset()
     {
         priorDropFrame = null;
+        lastDropHud = null;
+        settledDropSightings.Clear();
         coordLostSinceMs = null;
         mapSyncLostSinceMs = null;
         currentFloor = 0;
@@ -471,14 +479,61 @@ sealed class HyunggaPilot
         Phase = PilotPhase.TownWalkEntrance;
     }
 
-    private HyunggaObservation StabilizeGroupScroll(in HyunggaObservation frame)
+    internal HyunggaObservation StabilizeGroupScroll(in HyunggaObservation frame)
     {
         var prior = priorDropFrame;
         priorDropFrame = null;
+        var hud = lastDropHud;
+        lastDropHud = null;
         if (!frame.HasCoord || frame.UnknownOverlay || frame.DungeonTilesLoading || frame.ParchmentModalOpen
-            || frame.Location.Kind != MapKind.DungeonFloor || frame.LootDrops.Count < 2)
+            || frame.Location.Kind != MapKind.DungeonFloor)
             return frame;
         var here = new TilePos(frame.CoordX, frame.CoordY);
+        int floor = frame.Location.Floor;
+        long now = frame.ElapsedMs;
+        lastDropHud = (floor, here, now);
+        if (hud is not { } h || h.Floor != floor)
+            settledDropSightings.Clear();
+        bool hudSettled = hud is { } hs && hs.Floor == floor && hs.Here == here && frame.ElapsedMs - hs.Ms is > 0 and <= 600;
+        bool hudStepped = hud is { } hm && hm.Floor == floor && hm.Here.ManhattanTo(here) == 1 && frame.ElapsedMs - hm.Ms is > 0 and <= 600;
+        var stabilized = StabilizeScrolledDrops(frame, prior, here);
+        IReadOnlyList<DetectedLoot> drops = stabilized.LootDrops;
+        if (hudStepped && drops.Count > 0)
+        {
+            // Map a reading one tile ahead of a drop seen there while standing still back onto that tile,
+            // unless something was also seen still on the tile it reads. Never onto the tile just stepped on:
+            // a drop underfoot is hidden by the character, and a drop seen one tile ahead right after the step
+            // is more likely really ahead (hunt_20261204_230506 F9 (15,9)->(15,10): the HUD trailed the camera).
+            var step = new TilePos(here.X - hud!.Value.Here.X, here.Y - hud.Value.Here.Y);
+            bool SeenStill(LootKind kind, TilePos tile) =>
+                settledDropSightings.TryGetValue((floor, kind, tile), out long ms) && now - ms <= SettledDropMemoryMs;
+            drops = drops.Select(d =>
+            {
+                var back = new TilePos(d.Tile.X - step.X, d.Tile.Y - step.Y);
+                if (back == here || !SeenStill(d.Kind, back) || SeenStill(d.Kind, d.Tile)
+                    || drops.Any(o => o.Kind == d.Kind && o.Tile == back))
+                    return d;
+                return d with { Tile = back, DistanceTiles = here.ManhattanTo(back) };
+            }).ToArray();
+        }
+        if (hudSettled)
+        {
+            foreach (var d in drops)
+                settledDropSightings[(floor, d.Kind, d.Tile)] = frame.ElapsedMs;
+        }
+        if (settledDropSightings.Count > 64)
+        {
+            foreach (var key in settledDropSightings.Where(kv => now - kv.Value > SettledDropMemoryMs).Select(kv => kv.Key).ToList())
+                settledDropSightings.Remove(key);
+        }
+        return ReferenceEquals(drops, stabilized.LootDrops) ? stabilized : stabilized with { LootDrops = drops };
+    }
+
+    private HyunggaObservation StabilizeScrolledDrops(in HyunggaObservation frame,
+        (int Floor, TilePos Here, long Ms, IReadOnlyList<DetectedLoot> Drops)? prior, TilePos here)
+    {
+        if (frame.LootDrops.Count < 2)
+            return frame;
         var drops = frame.LootDrops;
         if (prior is { } p && p.Floor == frame.Location.Floor && frame.ElapsedMs - p.Ms is > 0 and <= 500
             && here.ManhattanTo(p.Here) == 1 && p.Drops.Count == drops.Count)

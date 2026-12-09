@@ -366,6 +366,63 @@ static class FarmTravelAudit
                 Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail));
             if (!ok) failures++;
         }
+
+        // 2026-12-09 193455 210615..219338ms F4 (trace-f4-drop-tile-wobble.jsonl): J(14,20) read as (14,20) while
+        // standing still but one tile ahead in the step direction on frames where the HUD tile had just changed
+        // ((14,21) after Down, (14,19) after Up, (13,20) after Left, (15,20) after Right). The pilot kept
+        // retargeting to those tiles, never pressed comma on (14,20), and gave up with chase_effort_exhausted.
+        // Replays the recorded HUD tiles and readings: every Jinhobak reading must come out as (14,20).
+        {
+            (long Ms, int X, int Y, (LootKind Kind, int X, int Y)[] Drops)[] frames =
+            [
+                (210615, 14, 20, []), (210790, 14, 20, []), (210963, 14, 20, []), (211140, 14, 20, []),
+                (211326, 15, 20, []), (211487, 15, 20, [(LootKind.Jinhobak, 14, 20)]),
+                (211695, 15, 21, [(LootKind.Jinhobak, 14, 21)]), (211950, 15, 21, [(LootKind.Jinhobak, 14, 20)]),
+                (212120, 15, 21, [(LootKind.Jinhobak, 14, 20)]), (212307, 15, 21, [(LootKind.Jinhobak, 14, 20)]),
+                (212522, 15, 21, [(LootKind.Jinhobak, 14, 20)]), (212691, 15, 21, []),
+                (212893, 15, 21, [(LootKind.Jinhobak, 14, 20)]), (213059, 15, 21, [(LootKind.Jinhobak, 14, 20)]),
+                (213457, 15, 21, [(LootKind.Jinhobak, 14, 20)]),
+                (213616, 15, 20, [(LootKind.Hobak, 15, 18), (LootKind.Jinhobak, 14, 19)]),
+                (213783, 15, 20, [(LootKind.Jinhobak, 14, 20)]), (213980, 15, 19, [(LootKind.Jinhobak, 14, 20)]),
+                (214223, 15, 18, [(LootKind.Jinhobak, 14, 19)]), (214577, 15, 18, [(LootKind.Jinhobak, 14, 20)]),
+                (214939, 15, 18, [(LootKind.Jinhobak, 14, 20)]), (215283, 15, 17, [(LootKind.Jinhobak, 14, 20)]),
+                (215639, 14, 17, [(LootKind.Jinhobak, 13, 20)]), (216004, 15, 17, [(LootKind.Jinhobak, 15, 20)]),
+                (216172, 15, 17, [(LootKind.Jinhobak, 14, 20)]), (216394, 15, 17, [(LootKind.Jinhobak, 14, 20)]),
+                (216567, 15, 17, [(LootKind.Jinhobak, 14, 20)]), (216773, 14, 17, [(LootKind.Jinhobak, 13, 20)]),
+                (217144, 14, 17, [(LootKind.Jinhobak, 14, 20)]), (217326, 14, 17, [(LootKind.Jinhobak, 14, 20)]),
+                (217488, 15, 17, [(LootKind.Jinhobak, 15, 20)]), (217846, 15, 18, [(LootKind.Jinhobak, 14, 21)]),
+                (218193, 15, 19, [(LootKind.Jinhobak, 14, 21)]), (218560, 15, 20, [(LootKind.Jinhobak, 14, 20)]),
+                (218794, 15, 21, [(LootKind.Jinhobak, 14, 21)]), (218963, 15, 20, [(LootKind.Jinhobak, 14, 19)]),
+                (219166, 15, 20, [(LootKind.Jinhobak, 14, 20)]), (219338, 15, 19, [(LootKind.Jinhobak, 14, 19)]),
+            ];
+            var pilot = NewPilot();
+            var trail = new List<string>();
+            int readings = 0, raw = 0, onTile = 0, otherKinds = 0;
+            foreach (var f in frames)
+            {
+                var pos = new TilePos(f.X, f.Y);
+                DetectedLoot[] seen = f.Drops.Select(d => new DetectedLoot(d.Kind, new TilePos(d.X, d.Y),
+                    960 + (d.X - f.X) * 54, 470 + (d.Y - f.Y) * 54, pos.ManhattanTo(new TilePos(d.X, d.Y)), 1100)).ToArray();
+                var obs = pilot.StabilizeGroupScroll(Observe(4, pos, f.Ms) with { LootDrops = seen });
+                foreach (var d in obs.LootDrops)
+                {
+                    if (d.Kind != LootKind.Jinhobak)
+                    {
+                        if (f.Drops.Any(o => o.Kind == d.Kind && o.X == d.Tile.X && o.Y == d.Tile.Y)) otherKinds++;
+                        continue;
+                    }
+                    readings++;
+                    if (d.Tile == new TilePos(14, 20)) onTile++;
+                }
+                raw += f.Drops.Count(d => d.Kind == LootKind.Jinhobak && d.X == 14 && d.Y == 20);
+                trail.Add($"{f.Ms} ({f.X},{f.Y}) {string.Join(' ', f.Drops.Select(d => $"{d.Kind}({d.X},{d.Y})"))} -> {string.Join(' ', obs.LootDrops.Select(d => $"{d.Kind}{d.Tile}"))}");
+            }
+            bool ok = readings > 0 && onTile == readings && otherKinds == 1;
+            Console.WriteLine($"1209 F4 drop read one tile ahead while stepping: onTile={onTile}/{readings} raw={raw}/{readings} hobakKept={otherKinds} pass={ok}");
+            if (!ok || verbose)
+                Console.WriteLine("  " + string.Join(Environment.NewLine + "  ", trail));
+            if (!ok) failures++;
+        }
         return failures;
     }
 
@@ -1281,22 +1338,27 @@ static class FarmTravelAudit
         {
             string dir = Path.Combine(casesRoot, "hunt_20261206_105644", "loot-review-708000-716000");
             var pF2 = NewPilot();
-            HyunggaCommand? at710862 = null, at711761 = null, at712459 = null, at713580 = null;
+            HyunggaCommand? at710862 = null, at711196 = null, at711761 = null, at712459 = null, at713580 = null;
             foreach (HuntTraceEntry r in LoadTraceRows(Path.Combine(dir, "trace-slice.jsonl")))
             {
                 var c = pF2.Step(ObserveTrace(r));
+                if (Environment.GetEnvironmentVariable("HYUNGGA_AUDIT_VERBOSE") == "1")
+                    Console.WriteLine($"    F2 {r.Ms} ({r.X},{r.Y}) {c.Hold}/{c.Tap} {c.StatusNote}");
                 if (c.PickupWithStep) pF2.RecordCompletedPickupStep(r.Ms + 220);
                 if (r.Ms == 710862) at710862 = c;
+                else if (r.Ms == 711196) at711196 = c;
                 else if (r.Ms == 711761) at711761 = c;
                 else if (r.Ms == 712459) at712459 = c;
                 else if (r.Ms == 713580) at713580 = c;
             }
-            bool f2Ok = at710862?.Tap == GameKey.Comma
+            // At 710513 the Jinhobak reads (19,4) one tile ahead of the Right step; since 2026-12-09 it is mapped back
+            // to (18,4) and taken with a one-tile step and landing check, so the comma may land on the next frame.
+            bool f2Ok = (at710862?.Tap == GameKey.Comma || at711196?.Tap == GameKey.Comma)
                 && at711761?.StatusNote.Contains("X = 18, Y = 3") == true
                 && at712459 is { Tap: GameKey.Up, PickupWithStep: false }
                 && at713580?.Tap == GameKey.Comma;
             Verify(f2Ok,
-                $"F2 105644 adjacent drops separate (710862={at710862?.Tap}, 711761={at711761?.StatusNote}, 712459={at712459?.Tap}/pws={at712459?.PickupWithStep}, 713580={at713580?.Tap})");
+                $"F2 105644 adjacent drops separate (710862={at710862?.Tap}, 711196={at711196?.Tap}, 711761={at711761?.StatusNote}, 712459={at712459?.Tap}/pws={at712459?.PickupWithStep}, 713580={at713580?.Tap})");
         }
 
         // 4. Negative check (112254/0-2500): cloud skill effects must NOT trigger Jinhobak false positives
